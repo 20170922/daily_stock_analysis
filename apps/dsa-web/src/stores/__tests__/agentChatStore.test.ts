@@ -1,4 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createElement } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { localizeParsedApiError } from '../../api/error';
+import { ApiErrorAlert } from '../../components/common/ApiErrorAlert';
+import { UiLanguageProvider, useUiLanguage } from '../../contexts/UiLanguageContext';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
 import { useAgentChatStore } from '../agentChatStore';
 import type { ActiveStockContext, ChatSessionDetail } from '../../api/agent';
 
@@ -14,7 +20,6 @@ vi.mock('../../api/agent', async (importOriginal) => {
         session_state: { selected_skill_ids: [] },
       })),
       chatStream: vi.fn(),
-      cancelChatStream: vi.fn(),
     },
   };
 });
@@ -40,7 +45,7 @@ function createStreamResponse(lines: string[]) {
 function accepted(
   requestId: string,
   sessionId = 'session-test',
-  backend: 'litellm' | 'codex_app_server' = 'litellm',
+  backend: 'litellm' = 'litellm',
 ) {
   return `data: ${JSON.stringify({
     type: 'accepted',
@@ -87,10 +92,7 @@ beforeEach(() => {
     hasInitialLoad: true,
     abortController: null,
     activeRequestId: null,
-    serverCancellation: false,
-    stopping: false,
     terminalStatus: null,
-    stopError: false,
   });
   vi.clearAllMocks();
   vi.mocked(agentApi.getChatSessions).mockResolvedValue([]);
@@ -195,7 +197,6 @@ describe('agentChatStore authoritative session owner', () => {
     });
     expect(useAgentChatStore.getState().messages).toHaveLength(1);
     expect(owner.abortController!.signal.aborted).toBe(false);
-    expect(agentApi.cancelChatStream).not.toHaveBeenCalled();
     stream.finish();
     await pending;
     expect(useAgentChatStore.getState().messages.map((m) => m.role)).toEqual(['user', 'assistant']);
@@ -263,7 +264,6 @@ describe('agentChatStore authoritative session owner', () => {
       sessionStateVersion: 1, activeStockContext: stockB, savedSkillIds: ['new'], loading: true });
     expect(useAgentChatStore.getState().messages.map((m) => m.content)).toEqual(['分析上证指数']);
     expect(ac.signal.aborted).toBe(false);
-    expect(agentApi.cancelChatStream).not.toHaveBeenCalled();
     stream.finish();
     await pending;
   });
@@ -393,6 +393,17 @@ describe('agentChatStore.startStream', () => {
     expect(agentApi.chatStream).toHaveBeenCalledTimes(1);
   });
 
+  it('preserves the HTTP 400 retirement error, messages and Skill draft without a retry', async () => {
+    useAgentChatStore.setState({ selectedSkillIds: ['risk'] });
+    vi.mocked(agentApi.chatStream).mockRejectedValue({response:{status:400,data:{
+      error:'backend_removed',message:'Codex App Server 已移除，请修正 Agent 设置',
+    }}});
+    await useAgentChatStore.getState().startStream({message:'风险呢',skills:[]});
+    expect(useAgentChatStore.getState()).toMatchObject({messages:[],selectedSkillIds:['risk'],
+      chatError:{code:'backend_removed',status:400},loading:false});
+    expect(agentApi.chatStream).toHaveBeenCalledTimes(1);
+  });
+
   it('ignores an unrelated pre-accepted error and still accepts the owned request', async () => {
     vi.mocked(agentApi.chatStream).mockResolvedValue(createStreamResponse([
       'data: {"type":"error","error_code":"session_state_conflict","message":"unrelated","request_id":"other","session_id":"session-test"}',
@@ -410,80 +421,11 @@ describe('agentChatStore.startStream', () => {
       loading: true,
       abortController: ac,
       activeRequestId: 'request-before-accepted',
-      serverCancellation: false,
     });
 
     void useAgentChatStore.getState().stopStream();
 
     expect(ac.signal.aborted).toBe(true);
-    expect(agentApi.cancelChatStream).not.toHaveBeenCalled();
-  });
-
-  it('asks the server to stop an accepted Codex request and keeps SSE open for cleanup', async () => {
-    const ac = new AbortController();
-    const cancellation = createDeferred<{ accepted: boolean; request_id: string }>();
-    vi.mocked(agentApi.cancelChatStream).mockReturnValue(cancellation.promise);
-    useAgentChatStore.setState({
-      loading: true,
-      abortController: ac,
-      activeRequestId: 'request-accepted',
-      serverCancellation: true,
-      stopping: false,
-    });
-
-    const stopPromise = useAgentChatStore.getState().stopStream();
-
-    expect(ac.signal.aborted).toBe(false);
-    expect(useAgentChatStore.getState().stopping).toBe(true);
-    expect(agentApi.cancelChatStream).toHaveBeenCalledWith('request-accepted');
-    cancellation.resolve({ accepted: true, request_id: 'request-accepted' });
-    await stopPromise;
-
-    expect(useAgentChatStore.getState().loading).toBe(true);
-    expect(useAgentChatStore.getState().stopping).toBe(true);
-    expect(ac.signal.aborted).toBe(false);
-  });
-
-  it('derives server-side stopping from the backend in accepted', async () => {
-    let streamController!: ReadableStreamDefaultController<Uint8Array>;
-    const acceptedReceived = createDeferred<void>();
-    vi.mocked(agentApi.chatStream).mockResolvedValue(new Response(
-      new ReadableStream({
-        start(controller) {
-          streamController = controller;
-        },
-      }),
-      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
-    ));
-    vi.mocked(agentApi.cancelChatStream).mockResolvedValue({
-      accepted: true,
-      request_id: 'request-live-codex',
-    });
-
-    const streamPromise = useAgentChatStore.getState().startStream(
-      {
-        message: '分析 AAPL',
-        session_id: 'session-test',
-        request_id: 'request-live-codex',
-      },
-      { onAccepted: () => acceptedReceived.resolve() },
-    );
-    streamController.enqueue(encoder.encode(
-      `${accepted('request-live-codex', 'session-test', 'codex_app_server')}\n`,
-    ));
-    await acceptedReceived.promise;
-
-    expect(useAgentChatStore.getState().serverCancellation).toBe(true);
-    await useAgentChatStore.getState().stopStream();
-    expect(agentApi.cancelChatStream).toHaveBeenCalledWith('request-live-codex');
-    expect(useAgentChatStore.getState().abortController?.signal.aborted).toBe(false);
-
-    streamController.enqueue(encoder.encode(
-      'data: {"type":"done","success":false,"content":"","backend":"codex_app_server","error_code":"cancelled"}\n',
-    ));
-    streamController.close();
-    await streamPromise;
-    expect(useAgentChatStore.getState().terminalStatus).toBe('cancelled');
   });
 
   it('does not create a session or user message when stopped before accepted', async () => {
@@ -507,7 +449,6 @@ describe('agentChatStore.startStream', () => {
     await useAgentChatStore.getState().stopStream();
     await streamPromise;
 
-    expect(agentApi.cancelChatStream).not.toHaveBeenCalled();
     expect(useAgentChatStore.getState().messages).toEqual([]);
     expect(useAgentChatStore.getState().chatError).toBeNull();
   });
@@ -600,10 +541,10 @@ describe('agentChatStore.startStream', () => {
     const onAccepted = vi.fn();
     vi.mocked(agentApi.chatStream).mockResolvedValue(
       createStreamResponse([
-        accepted('request-success', 'session-test', 'codex_app_server'),
+        accepted('request-success', 'session-test', 'litellm'),
         'data: {"type":"thinking","step":1,"message":"分析中"}',
         'data: {"type":"tool_done","tool":"quote","display_name":"行情","success":true,"duration":0.3}',
-        'data: {"type":"done","success":true,"content":"最终分析结果","backend":"codex_app_server"}',
+        'data: {"type":"done","success":true,"content":"最终分析结果","backend":"litellm"}',
       ]),
     );
 
@@ -620,7 +561,7 @@ describe('agentChatStore.startStream', () => {
     expect(onAccepted).toHaveBeenCalledTimes(1);
     expect(onAccepted).toHaveBeenCalledWith({
       type: 'accepted',
-      backend: 'codex_app_server',
+      backend: 'litellm',
       request_id: 'request-success',
       session_id: 'session-test',
     });
@@ -629,13 +570,13 @@ describe('agentChatStore.startStream', () => {
       role: 'user',
       content: '分析茅台',
       skillName: '趋势技能',
-      backend: 'codex_app_server',
+      backend: 'litellm',
     });
     expect(state.messages[1]).toMatchObject({
       role: 'assistant',
       content: '最终分析结果',
       skillName: '趋势技能',
-      backend: 'codex_app_server',
+      backend: 'litellm',
     });
     expect(state.messages[1].thinkingSteps).toHaveLength(2);
     expect(state.chatError).toBeNull();
@@ -663,6 +604,15 @@ describe('agentChatStore.startStream', () => {
       expect.any(Object),
     );
     expect(useAgentChatStore.getState().chatError).toBeNull();
+  });
+
+  it('rejects a retired backend in live accepted without committing state', async () => {
+    vi.mocked(agentApi.chatStream).mockResolvedValue(new Response(
+      accepted('retired-request', 'session-test').replace('litellm', 'codex_app_server'),
+    ));
+    await useAgentChatStore.getState().startStream({ message: '分析 AAPL', request_id: 'retired-request' });
+    expect(useAgentChatStore.getState().messages).toEqual([]);
+    expect(useAgentChatStore.getState().chatError).not.toBeNull();
   });
 
   it('rejects a duplicate accepted event without duplicating the user turn', async () => {
@@ -707,26 +657,6 @@ describe('agentChatStore.startStream', () => {
       title: '请求未被接受',
       rawMessage: 'Agent stream emitted done before accepted.',
     });
-  });
-
-  it('treats an accepted cancelled turn as a terminal state, not an error', async () => {
-    vi.mocked(agentApi.chatStream).mockResolvedValue(
-      createStreamResponse([
-        accepted('request-cancelled', 'session-test', 'codex_app_server'),
-        'data: {"type":"done","success":false,"content":"","error":"本次 Codex Agent 问股已取消。","backend":"codex_app_server","error_code":"cancelled"}',
-      ]),
-    );
-
-    await useAgentChatStore.getState().startStream({
-      message: '分析茅台',
-      session_id: 'session-test',
-      request_id: 'request-cancelled',
-    });
-
-    const state = useAgentChatStore.getState();
-    expect(state.terminalStatus).toBe('cancelled');
-    expect(state.chatError).toBeNull();
-    expect(state.messages).toHaveLength(1);
   });
 
   it('preserves multiple selected skills on accepted user and assistant messages', async () => {
@@ -829,26 +759,6 @@ describe('agentChatStore.startStream', () => {
       category: 'upstream_timeout',
       rawMessage: 'connect timeout while calling upstream provider',
     });
-  });
-
-  it('uses a Codex-specific fallback after Codex was accepted', async () => {
-    vi.mocked(agentApi.chatStream).mockResolvedValue(
-      createStreamResponse([
-        accepted('request-codex-error', 'session-test', 'codex_app_server'),
-        'data: {"type":"error","backend":"codex_app_server","error_code":"login_required","error":"","message":""}',
-      ]),
-    );
-
-    await useAgentChatStore.getState().startStream({
-      message: '分析茅台',
-      session_id: 'session-test',
-      request_id: 'request-codex-error',
-    });
-
-    const error = useAgentChatStore.getState().chatError;
-    expect(error?.message).toContain('Codex Agent');
-    expect(error?.message).toContain('Agent 设置');
-    expect(error?.message).not.toContain('API Key');
   });
 });
 
@@ -988,5 +898,204 @@ describe('agentChatStore session Skill state', () => {
     useAgentChatStore.getState().startNewChat();
 
     expect(useAgentChatStore.getState().selectedSkillIds).toBeNull();
+  });
+
+  describe('localization (EN)', () => {
+    afterEach(() => {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+      document.documentElement.lang = '';
+    });
+
+    it('localizes default skill label, separator, interrupted stream, empty content, and protocol error in English', async () => {
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+
+      vi.mocked(agentApi.chatStream).mockResolvedValueOnce(
+        createStreamResponse([
+          accepted('req-en-empty'),
+          'data: {"type":"done","success":true,"content":""}',
+        ]),
+      );
+      await useAgentChatStore.getState().startStream(
+        { message: 'Analyze AAPL', session_id: 'session-test', request_id: 'req-en-empty' },
+      );
+      expect(useAgentChatStore.getState().messages[0].skillName).toBe('General');
+      expect(useAgentChatStore.getState().messages[1].content).toBe('(No content)');
+
+      vi.mocked(agentApi.chatStream).mockResolvedValueOnce(
+        createStreamResponse([
+          accepted('req-en-multi'),
+          'data: {"type":"done","success":true,"content":"Done"}',
+        ]),
+      );
+      await useAgentChatStore.getState().startStream(
+        { message: 'Analyze AAPL', session_id: 'session-test', request_id: 'req-en-multi', skills: ['bull_trend', 'risk'] },
+        { skillNames: ['Bull Trend', 'Risk Control'] },
+      );
+      expect(useAgentChatStore.getState().messages.at(-1)?.skillName).toBe('Bull Trend, Risk Control');
+
+      vi.mocked(agentApi.chatStream).mockResolvedValueOnce(
+        createStreamResponse([
+          accepted('req-en-interrupted'),
+          'data: {"type":"thinking","step":1,"message":"Working"}',
+        ]),
+      );
+      await useAgentChatStore.getState().startStream({
+        message: 'Analyze AAPL',
+        session_id: 'session-test',
+        request_id: 'req-en-interrupted',
+      });
+      expect(useAgentChatStore.getState().chatError).toMatchObject({
+        title: 'Incomplete response',
+        message: 'The Agent stream was interrupted before completion. Please try again.',
+      });
+
+      vi.mocked(agentApi.chatStream).mockResolvedValueOnce(
+        createStreamResponse([
+          'data: {"type":"done","success":false,"error":"context failed"}',
+        ]),
+      );
+      await useAgentChatStore.getState().startStream({
+        message: 'Analyze AAPL',
+        session_id: 'session-test',
+        request_id: 'req-en-unaccepted',
+      });
+      expect(useAgentChatStore.getState().chatError).toMatchObject({
+        title: 'Request not accepted',
+        message: 'The Agent did not acknowledge this message. Keep your input and try again.',
+      });
+    });
+
+    it('uses the active language when an SSE stream is interrupted after an in-flight language switch', async () => {
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+      document.documentElement.lang = 'zh-CN';
+
+      let controllerRef!: ReadableStreamDefaultController<Uint8Array>;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controllerRef = controller;
+          controller.enqueue(encoder.encode(`${accepted('req-switch')}\n`));
+        },
+      });
+      vi.mocked(agentApi.chatStream).mockResolvedValueOnce(
+        new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+
+      const pending = useAgentChatStore.getState().startStream({
+        message: '分析 600519',
+        session_id: 'session-test',
+        request_id: 'req-switch',
+      });
+
+      await vi.waitFor(() => {
+        expect(useAgentChatStore.getState().messages).toHaveLength(1);
+      });
+      document.documentElement.lang = 'en';
+      controllerRef.close();
+      await pending;
+
+      expect(useAgentChatStore.getState().chatError).toMatchObject({
+        title: 'Incomplete response',
+        message: 'The Agent stream was interrupted before completion. Please try again.',
+      });
+    });
+
+    it('re-localizes settled stream protocol and interruption errors when UI language switches afterward (OR-COR-5d4b8f21)', async () => {
+      const ChatErrorHarness = () => {
+        const chatError = useAgentChatStore((s) => s.chatError);
+        const { setLanguage } = useUiLanguage();
+        return createElement(
+          'div',
+          null,
+          createElement('button', { type: 'button', onClick: () => setLanguage('en') }, 'switch-en'),
+          createElement('button', { type: 'button', onClick: () => setLanguage('zh') }, 'switch-zh'),
+          chatError ? createElement(ApiErrorAlert, { error: chatError }) : null,
+        );
+      };
+
+      // 1. Settled protocolError (unaccepted stream event) created in zh, switched zh -> en -> zh
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+      document.documentElement.lang = 'zh-CN';
+      vi.mocked(agentApi.chatStream).mockResolvedValueOnce(
+        createStreamResponse([
+          'data: {"type":"done","success":false,"error":"context failed"}',
+        ]),
+      );
+      await useAgentChatStore.getState().startStream({
+        message: '分析 600519',
+        session_id: 'session-test',
+        request_id: 'req-settled-protocol',
+      });
+      const settledProtocolError = useAgentChatStore.getState().chatError!;
+      expect(settledProtocolError.title).toBe('请求未被接受');
+
+      const { unmount } = render(
+        createElement(UiLanguageProvider, null, createElement(ChatErrorHarness)),
+      );
+      expect(screen.getByText('请求未被接受')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'switch-en' }));
+      expect(screen.getByText('Request not accepted')).toBeInTheDocument();
+      expect(screen.getByText('The Agent did not acknowledge this message. Keep your input and try again.')).toBeInTheDocument();
+      expect(screen.getByRole('alert').textContent).not.toMatch(/[\u4e00-\u9fff]/);
+      expect(localizeParsedApiError(settledProtocolError, 'en')).toMatchObject({
+        title: 'Request not accepted',
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'switch-zh' }));
+      expect(screen.getByText('请求未被接受')).toBeInTheDocument();
+      unmount();
+
+      // 2. Settled incomplete stream error created in en, switched en -> zh -> en
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+      document.documentElement.lang = 'en';
+      vi.mocked(agentApi.chatStream).mockResolvedValueOnce(
+        createStreamResponse([accepted('req-settled-incomplete')]),
+      );
+      await useAgentChatStore.getState().startStream({
+        message: 'Analyze AAPL',
+        session_id: 'session-test',
+        request_id: 'req-settled-incomplete',
+      });
+      expect(useAgentChatStore.getState().chatError?.title).toBe('Incomplete response');
+
+      const { unmount: unmountIncomplete } = render(
+        createElement(UiLanguageProvider, null, createElement(ChatErrorHarness)),
+      );
+      expect(screen.getByText('Incomplete response')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'switch-zh' }));
+      expect(screen.getByText('回复未完整返回')).toBeInTheDocument();
+      expect(screen.getByText('Agent 流式响应在完成前中断，请重试。')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'switch-en' }));
+      expect(screen.getByText('Incomplete response')).toBeInTheDocument();
+      unmountIncomplete();
+
+      // 3. Settled stream error with custom error_code + empty message (fallback) preserves resolver & code
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+      document.documentElement.lang = 'zh-CN';
+      vi.mocked(agentApi.chatStream).mockResolvedValueOnce(
+        createStreamResponse([
+          accepted('req-settled-fallback'),
+          'data: {"type":"error","error_code":"custom_stream_err","request_id":"req-settled-fallback","session_id":"session-test"}',
+        ]),
+      );
+      await useAgentChatStore.getState().startStream({
+        message: '分析 600519',
+        session_id: 'session-test',
+        request_id: 'req-settled-fallback',
+      });
+      const fallbackErr = useAgentChatStore.getState().chatError!;
+      expect(fallbackErr.code).toBe('custom_stream_err');
+      expect(fallbackErr.message).toContain('分析出错');
+
+      const localizedFallbackEn = localizeParsedApiError(fallbackErr, 'en');
+      expect(localizedFallbackEn.code).toBe('custom_stream_err');
+      expect(localizedFallbackEn.message).toContain('Analysis error');
+      expect(localizedFallbackEn.message).not.toMatch(/[\u4e00-\u9fff]/);
+    });
   });
 });

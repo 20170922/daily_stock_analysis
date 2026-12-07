@@ -2,12 +2,14 @@ import { create } from 'zustand';
 import { agentApi, decodeChatState, isAbortError } from '../api/agent';
 import type { ActiveStockContext, ChatSessionItem, ChatStateFields, ChatStreamRequest, DecodedChatState } from '../api/agent';
 import {
+  createLocalizedParsedApiError,
   createParsedApiError,
   getParsedApiError,
   isApiRequestError,
   isParsedApiError,
   type ParsedApiError,
 } from '../api/error';
+import { resolveActiveUiLanguage } from '../utils/format';
 import { generateUUID } from '../utils/uuid';
 
 const STORAGE_KEY_SESSION = 'dsa_chat_session_id';
@@ -18,6 +20,7 @@ export interface ProgressStep {
   stage?: string;
   tool?: string;
   display_name?: string;
+  summary?: string;
   status?: string;
   success?: boolean;
   duration?: number;
@@ -55,13 +58,13 @@ export interface StreamMeta {
 
 export interface StreamAcceptedEvent extends ChatStateFields {
   type: 'accepted';
-  backend: 'litellm' | 'codex_app_server';
+  backend: 'litellm';
   request_id: string;
   session_id: string;
   session_state?: { selected_skill_ids: string[] | null };
 }
 
-type StreamTerminalStatus = 'cancelled' | 'timeout' | null;
+type StreamTerminalStatus = 'timeout' | null;
 
 type StreamFailureEvent = {
   type: string;
@@ -72,12 +75,6 @@ type StreamFailureEvent = {
   backend?: string;
   error_code?: string;
 };
-
-function streamFailureFallback(event: StreamFailureEvent, defaultMessage: string): string {
-  return event.backend === 'codex_app_server'
-    ? 'Codex Agent 暂时无法完成本次问股，请查看 Agent 设置中的运行状态。'
-    : defaultMessage;
-}
 
 function getFirstMeaningfulStreamError(...candidates: Array<unknown>): unknown {
   for (const candidate of candidates) {
@@ -96,22 +93,32 @@ function getFirstMeaningfulStreamError(...candidates: Array<unknown>): unknown {
   return undefined;
 }
 
+type LocalizedFallback = {
+  zh: string;
+  en: string;
+};
+
 function getStreamFailureError(
   event: StreamFailureEvent,
-  fallbackMessage: string,
+  fallbackMessage: LocalizedFallback,
 ): ParsedApiError {
   if (event.error_code === 'session_state_conflict') {
     return getParsedApiError({ code: event.error_code, message: event.message });
   }
-  const parsed = getParsedApiError(
-    getFirstMeaningfulStreamError(
-      event.error,
-      event.message,
-      event.content,
-      fallbackMessage,
-    ),
+  const meaningful = getFirstMeaningfulStreamError(
+    event.error,
+    event.message,
+    event.content,
   );
-  return event.error_code ? { ...parsed, code: event.error_code } : parsed;
+  return createLocalizedParsedApiError((language) => {
+    const parsed = getParsedApiError(
+      meaningful !== undefined
+        ? meaningful
+        : (language === 'en' ? fallbackMessage.en : fallbackMessage.zh),
+      language,
+    );
+    return event.error_code ? { ...parsed, code: event.error_code } : parsed;
+  });
 }
 
 interface AgentChatState {
@@ -139,10 +146,7 @@ interface AgentChatState {
   hasInitialLoad: boolean;
   abortController: AbortController | null;
   activeRequestId: string | null;
-  serverCancellation: boolean;
-  stopping: boolean;
   terminalStatus: StreamTerminalStatus;
-  stopError: boolean;
 }
 
 interface AgentChatActions {
@@ -170,7 +174,7 @@ const emptySessionState = {
 };
 const emptyStreamState = {
   loading: false, progressSteps: [], abortController: null, activeRequestId: null,
-  serverCancellation: false, stopping: false, terminalStatus: null, stopError: false,
+  terminalStatus: null,
 };
 
 // null rejects the response. {} keeps the newer state but can still acknowledge
@@ -234,16 +238,6 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       if (ownsRead()) set({ chatError: getParsedApiError(error) });
     }
   };
-  const deliverServerCancellation = async (requestId: string): Promise<void> => {
-    try {
-      await agentApi.cancelChatStream(requestId);
-    } catch {
-      const current = get();
-      if (current.activeRequestId === requestId && current.loading) {
-        set({ stopping: false, stopError: true });
-      }
-    }
-  };
 
   return {
   messages: [],
@@ -262,10 +256,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
   hasInitialLoad: false,
   abortController: null,
   activeRequestId: null,
-  serverCancellation: false,
-  stopping: false,
   terminalStatus: null,
-  stopError: false,
 
   setSelectedSkillIds: (skillIds) => set((s) => ({ selectedSkillIds: [...skillIds],
     skillDraftRevision: s.skillDraftRevision + 1, skillDraftDirty: true })),
@@ -335,15 +326,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
   },
 
   stopStream: async () => {
-    const state = get();
-    if (!state.loading || state.stopping) return;
-    if (!state.serverCancellation || !state.activeRequestId) {
-      state.abortController?.abort();
-      return;
-    }
-
-    set({ stopping: true, stopError: false });
-    await deliverServerCancellation(state.activeRequestId);
+    get().abortController?.abort();
   },
 
   startStream: async (payload, meta) => {
@@ -357,12 +340,11 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     set({
       abortController: ac,
       activeRequestId: requestId,
-      serverCancellation: false,
-      stopping: false,
       terminalStatus: null,
-      stopError: false,
     });
 
+    const isCurrentlyEnglish = () => resolveActiveUiLanguage() === 'en';
+    const startIsEnglish = isCurrentlyEnglish();
     const streamSessionId = payload.session_id || storeSessionId;
     const ownsStream = () => {
       const state = get();
@@ -372,8 +354,8 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     };
     const skillNames = meta?.skillNames?.length
       ? meta.skillNames
-      : [meta?.skillName ?? '通用'];
-    const skillName = skillNames.join('、');
+      : [meta?.skillName ?? (startIsEnglish ? 'General' : '通用')];
+    const skillName = skillNames.join(startIsEnglish ? ', ' : '、');
 
     const userMessage: Message = {
       id: Date.now().toString(),
@@ -405,11 +387,16 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       let receivedDoneEvent = false;
       let acceptedEvent: StreamAcceptedEvent | null = null;
       const currentProgressSteps: ProgressStep[] = [];
-      const protocolError = (message: string) => createParsedApiError({
-        title: '请求未被接受',
-        message: 'Agent 没有确认接收本次问题，请保留当前内容后重试。',
-        rawMessage: message,
-        category: 'upstream_network',
+      const protocolError = (message: string) => createLocalizedParsedApiError((language) => {
+        const currentIsEnglish = language === 'en';
+        return createParsedApiError({
+          title: currentIsEnglish ? 'Request not accepted' : '请求未被接受',
+          message: currentIsEnglish
+            ? 'The Agent did not acknowledge this message. Keep your input and try again.'
+            : 'Agent 没有确认接收本次问题，请保留当前内容后重试。',
+          rawMessage: message,
+          category: 'upstream_network',
+        });
       });
       const processLine = (line: string) => {
         if (!line.startsWith('data: ') || !ownsStream() || ac.signal.aborted) return;
@@ -424,7 +411,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
             throw protocolError('Agent stream emitted accepted more than once.');
           }
           if (
-            (event.backend !== 'litellm' && event.backend !== 'codex_app_server')
+            event.backend !== 'litellm'
             || event.request_id !== requestId
             || event.session_id !== streamSessionId
           ) {
@@ -442,7 +429,6 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           set((s) => ({
             ...statePatch,
             messages: [...s.messages, { ...userMessage, backend: acceptedEvent!.backend }],
-            serverCancellation: acceptedEvent!.backend === 'codex_app_server',
             sessions: s.sessions.some((x) => x.session_id === streamSessionId)
               ? s.sessions
               : [
@@ -460,24 +446,18 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           return;
         }
         if (event.type === 'error') {
-          set({ stopError: false });
           const failureEvent = event as unknown as StreamFailureEvent;
           throw getStreamFailureError(
             failureEvent,
-            streamFailureFallback(failureEvent, '分析出错'),
+            { zh: '分析出错', en: 'Analysis error' },
           );
         }
         if (!acceptedEvent) {
           throw protocolError(`Agent stream emitted ${event.type || 'an unknown event'} before accepted.`);
         }
         if (event.type === 'done') {
-          set({ stopError: false });
           receivedDoneEvent = true;
           const doneEvent = event as unknown as StreamFailureEvent;
-          if (doneEvent.error_code === 'cancelled') {
-            set({ terminalStatus: 'cancelled' });
-            return;
-          }
           if (doneEvent.error_code === 'timeout') {
             set({ terminalStatus: 'timeout' });
             return;
@@ -485,7 +465,10 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           if (doneEvent.success === false) {
             throw getStreamFailureError(
               doneEvent,
-              streamFailureFallback(doneEvent, '大模型调用出错，请检查 API Key 配置'),
+              {
+                zh: '大模型调用出错，请检查 API Key 配置',
+                en: 'LLM call failed; please check your API Key configuration',
+              },
             );
           }
           finalContent = doneEvent.content ?? '';
@@ -529,11 +512,16 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       }
 
       if (!receivedDoneEvent && !ac.signal.aborted) {
-        throw createParsedApiError({
-          title: '回复未完整返回',
-          message: 'Agent 流式响应在完成前中断，请重试。',
-          rawMessage: 'Agent stream ended before a done event was received.',
-          category: 'upstream_network',
+        throw createLocalizedParsedApiError((language) => {
+          const currentIsEnglish = language === 'en';
+          return createParsedApiError({
+            title: currentIsEnglish ? 'Incomplete response' : '回复未完整返回',
+            message: currentIsEnglish
+              ? 'The Agent stream was interrupted before completion. Please try again.'
+              : 'Agent 流式响应在完成前中断，请重试。',
+            rawMessage: 'Agent stream ended before a done event was received.',
+            category: 'upstream_network',
+          });
         });
       }
 
@@ -547,7 +535,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
             {
               id: (Date.now() + 1).toString(),
               role: 'assistant',
-              content: finalContent || '（无内容）',
+              content: finalContent || (isCurrentlyEnglish() ? '(No content)' : '（无内容）'),
               skills: payload.skills,
               skill: payload.skills?.[0],
               skillNames,
@@ -579,8 +567,6 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           progressSteps: [],
           abortController: null,
           activeRequestId: null,
-          serverCancellation: false,
-          stopping: false,
         });
         await get().loadSessions();
       }

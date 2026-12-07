@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import threading
 import time
@@ -18,8 +18,29 @@ from typing import Callable
 import pandas as pd
 import requests
 
+from data_provider.baostock_fetcher import (
+    BAOSTOCK_SESSION_LOCK,
+    acquire_baostock_session_lock,
+    baostock_socket_io_guard,
+    check_baostock_pagination_complete,
+)
+from src.core.stock_execution_context import raise_if_stock_cancelled
+from src.services.screening.config import get_screening_env_value
+from src.services.screening.source_guard import (
+    SourceCallTimeout,
+    call_with_timeout,
+    get_current_source_call_cancel_event,
+    get_current_source_call_deadline,
+    parse_source_timeout_seconds,
+    register_source_call_cancel_callback,
+)
+from data_provider.tushare_fetcher import (
+    TUSHARE_PERMISSION_COOLDOWN_SECONDS,
+    _build_tushare_token_scope,
+    is_tushare_permission_error,
+)
+from src.utils.rsi import wilder_rsi
 from src.core.trading_calendar import MarketPhase, build_market_phase_context, get_market_for_stock, is_market_open
-from src.services.screening.source_guard import call_with_timeout, parse_source_timeout_seconds
 
 _DAILY_FEATURE_DEFAULTS = {
     "daily_data_points": pd.NA,
@@ -54,8 +75,7 @@ _SOURCE_HEALTH_FAILURE_THRESHOLD = 3
 _SOURCE_HEALTH_COOLDOWN_SECONDS = 5 * 60
 _DAILY_CALL_TIMEOUT_SECONDS = 20.0
 _DEFAULT_TUSHARE_HTTP_URL = "http://api.waditu.com"
-_BAOSTOCK_LOCK = threading.Lock()
-_BAOSTOCK_OUTAGE_ERROR: str | None = None
+_BAOSTOCK_LOCK = BAOSTOCK_SESSION_LOCK
 _SOURCE_HEALTH: dict[str, dict[str, object]] = {}
 _SOURCE_HEALTH_LOCK = threading.Lock()
 
@@ -133,7 +153,11 @@ def enrich_daily_features(
     else:
         worker_limit = min(_normalize_max_workers(max_workers), len(fetch_requests))
         with ThreadPoolExecutor(max_workers=worker_limit) as executor:
-            fetched_rows = list(executor.map(fetch_one, fetch_requests))
+            futures = [
+                executor.submit(contextvars.copy_context().run, fetch_one, request)
+                for request in fetch_requests
+            ]
+            fetched_rows = [future.result() for future in futures]
 
     for idx, features, error, metadata in fetched_rows:
         for flag in str(metadata.get("daily_quality_flags") or "").split(";"):
@@ -298,8 +322,12 @@ def fetch_daily_history(
                     )
                 return result
             except Exception as exc:  # noqa: BLE001 - aggregated below
-                if attempt >= attempts - 1:
-                    errors.append(f"{current} after {attempts} attempts: {exc}")
+                non_retryable_permission = (
+                    current == "tushare" and is_tushare_permission_error(exc)
+                )
+                if attempt >= attempts - 1 or non_retryable_permission:
+                    used_attempts = attempt + 1
+                    errors.append(f"{current} after {used_attempts} attempts: {exc}")
                     _record_source_failure(current, exc)
                     break
                 time.sleep(min(0.5 * (attempt + 1), 2.0))
@@ -377,10 +405,32 @@ def _daily_call_timeout_seconds() -> float | None:
     )
 
 
+def _current_tushare_scope() -> tuple[str, str] | None:
+    http_url = (
+        get_screening_env_value("TUSHARE_API_URL").strip()
+        or get_screening_env_value("TUSHARE_HTTP_URL").strip()
+        or _DEFAULT_TUSHARE_HTTP_URL
+    )
+    return _build_tushare_token_scope(_tushare_token(), http_url)
+
+
+def _refresh_permission_cooldown_locked(source: str, state: dict[str, object]) -> None:
+    if source == "tushare" and state.get("disabled_by_permission"):
+        if state.get("disabled_token_scope") != _current_tushare_scope():
+            state["failures"] = 0.0
+            state["disabled_until"] = 0.0
+            state["disabled_by_permission"] = False
+            state["disabled_token_scope"] = None
+
+
 def _rank_daily_sources_by_health(sources: tuple[str, ...]) -> tuple[tuple[str, ...], list[str]]:
     """Move unhealthy daily sources later while preserving default order ties."""
     now = time.monotonic()
     with _SOURCE_HEALTH_LOCK:
+        for source in sources:
+            live = _SOURCE_HEALTH.get(source)
+            if live is not None:
+                _refresh_permission_cooldown_locked(source, live)
         health = {source: dict(_SOURCE_HEALTH.get(source, {})) for source in sources}
     default_rank = {source: idx for idx, source in enumerate(sources)}
 
@@ -403,11 +453,16 @@ def _source_disabled_reason(source: str) -> str | None:
         state = _SOURCE_HEALTH.get(source)
         if not state:
             return None
+        _refresh_permission_cooldown_locked(source, state)
         disabled_until = float(state.get("disabled_until", 0.0))
         if disabled_until <= now:
             if disabled_until:
                 state["disabled_until"] = 0.0
+                state["disabled_by_permission"] = False
+                state["disabled_token_scope"] = None
             return None
+        if state.get("disabled_by_permission"):
+            return f"temporarily disabled for {disabled_until - now:.1f}s due to insufficient Tushare permission/points"
         return f"temporarily disabled for {disabled_until - now:.1f}s after repeated failures"
 
 
@@ -418,6 +473,8 @@ def _record_source_success(source: str, *, rows: int | None = None) -> None:
         state["successes"] = successes
         state["failures"] = 0.0
         state["disabled_until"] = 0.0
+        state["disabled_by_permission"] = False
+        state["disabled_token_scope"] = None
         state["last_success_at"] = time.time()
         if rows is not None:
             state["last_rows"] = float(rows)
@@ -427,6 +484,11 @@ def _record_source_success(source: str, *, rows: int | None = None) -> None:
 
 def _record_source_failure(source: str, error: object | None = None) -> None:
     now = time.monotonic()
+    permission_denied = (
+        source == "tushare"
+        and isinstance(error, BaseException)
+        and is_tushare_permission_error(error)
+    )
     with _SOURCE_HEALTH_LOCK:
         state = _SOURCE_HEALTH.setdefault(source, {"failures": 0.0, "disabled_until": 0.0})
         failures = float(state.get("failures", 0.0)) + 1.0
@@ -435,8 +497,14 @@ def _record_source_failure(source: str, error: object | None = None) -> None:
         state["last_failure_at"] = time.time()
         if error is not None:
             state["last_error"] = " ".join(str(error).split())
-        if failures >= _SOURCE_HEALTH_FAILURE_THRESHOLD:
+        if permission_denied:
+            state["disabled_until"] = now + float(TUSHARE_PERMISSION_COOLDOWN_SECONDS)
+            state["disabled_by_permission"] = True
+            state["disabled_token_scope"] = _current_tushare_scope()
+        elif failures >= _SOURCE_HEALTH_FAILURE_THRESHOLD:
             state["disabled_until"] = now + _SOURCE_HEALTH_COOLDOWN_SECONDS
+            state["disabled_by_permission"] = False
+            state["disabled_token_scope"] = None
 
 
 def daily_source_health_snapshot() -> dict[str, dict[str, float | bool | str]]:
@@ -449,7 +517,10 @@ def _daily_source_health_snapshot(sources: tuple[str, ...]) -> dict[str, dict[st
     snapshot: dict[str, dict[str, float | bool | str]] = {}
     with _SOURCE_HEALTH_LOCK:
         for source in sources:
-            state = dict(_SOURCE_HEALTH.get(source, {}))
+            live_state = _SOURCE_HEALTH.get(source)
+            if live_state is not None:
+                _refresh_permission_cooldown_locked(source, live_state)
+            state = dict(live_state or {})
             disabled_until = float(state.get("disabled_until", 0.0))
             cooldown_remaining = max(disabled_until - now, 0.0)
             snapshot[source] = {
@@ -780,7 +851,7 @@ def _fetch_daily_tushare(code: str, *, lookback_days: int) -> pd.DataFrame:
 
     start_date = (datetime.now() - timedelta(days=max(lookback_days * 2, 90))).strftime("%Y%m%d")
     end_date = datetime.now().strftime("%Y%m%d")
-    adj = _normalize_tushare_adj(os.getenv("TUSHARE_DAILY_ADJ", "qfq"))
+    adj = _normalize_tushare_adj(get_screening_env_value("TUSHARE_DAILY_ADJ", "qfq"))
     ts_code = _to_tushare_code(code)
     df = pro.daily(
         ts_code=ts_code,
@@ -806,8 +877,8 @@ def _fetch_daily_tushare(code: str, *, lookback_days: int) -> pd.DataFrame:
 
 def _tushare_token() -> str:
     return (
-        os.getenv("TUSHARE_TOKEN", "").strip()
-        or os.getenv("TUSHARE_API_TOKEN", "").strip()
+        get_screening_env_value("TUSHARE_TOKEN").strip()
+        or get_screening_env_value("TUSHARE_API_TOKEN").strip()
     )
 
 
@@ -822,8 +893,8 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
         pass
 
     http_url = (
-        os.getenv("TUSHARE_API_URL", "").strip()
-        or os.getenv("TUSHARE_HTTP_URL", "").strip()
+        get_screening_env_value("TUSHARE_API_URL").strip()
+        or get_screening_env_value("TUSHARE_HTTP_URL").strip()
         or _DEFAULT_TUSHARE_HTTP_URL
     )
     try:
@@ -898,46 +969,88 @@ def _fetch_daily_baostock(code: str, *, lookback_days: int) -> pd.DataFrame:
     except ImportError as exc:
         raise RuntimeError("baostock not installed; pip install baostock") from exc
 
-    global _BAOSTOCK_OUTAGE_ERROR
-    if _BAOSTOCK_OUTAGE_ERROR is not None:
-        raise RuntimeError(_BAOSTOCK_OUTAGE_ERROR)
+    cancel_event = get_current_source_call_cancel_event()
+    call_deadline = get_current_source_call_deadline()
 
+    def _cancel_exc() -> SourceCallTimeout:
+        return SourceCallTimeout("daily source baostock cancelled after timeout")
+
+    def _raise_if_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _cancel_exc()
+        if call_deadline is not None and time.monotonic() >= call_deadline:
+            raise _cancel_exc()
+        raise_if_stock_cancelled()
+
+    _raise_if_cancelled()
     bs_code = _to_baostock_code(code)
     start_date = (datetime.now() - timedelta(days=max(lookback_days * 2, 90))).strftime("%Y-%m-%d")
     end_date = datetime.now().strftime("%Y-%m-%d")
 
-    with _BAOSTOCK_LOCK:
-        if _BAOSTOCK_OUTAGE_ERROR is not None:
-            raise RuntimeError(_BAOSTOCK_OUTAGE_ERROR)
-
-        login_result = bs.login()
-        try:
-            login_error_code = str(getattr(login_result, "error_code", "0"))
-            if login_error_code not in {"", "0"}:
-                login_error_msg = getattr(login_result, "error_msg", "")
-                raise RuntimeError(f"baostock login error {login_error_code}: {login_error_msg}")
-
-            rs = bs.query_history_k_data_plus(
-                bs_code,
-                "date,open,high,low,close,volume,amount",
-                start_date=start_date,
-                end_date=end_date,
-                frequency="d",
-                adjustflag="2",
-            )
-            if rs.error_code != "0":
-                message = f"baostock error {rs.error_code}: {rs.error_msg}"
-                if _is_baostock_network_outage(rs.error_code, rs.error_msg):
-                    _BAOSTOCK_OUTAGE_ERROR = message
-                raise RuntimeError(message)
-            rows = []
-            while rs.next():
-                rows.append(rs.get_row_data())
-        finally:
+    lock_timeout = (
+        max(0.0, call_deadline - time.monotonic())
+        if call_deadline is not None
+        else None
+    )
+    with acquire_baostock_session_lock(
+        lock=_BAOSTOCK_LOCK,
+        timeout_seconds=lock_timeout,
+        cancel_event=cancel_event,
+        cancel_exc_factory=_cancel_exc,
+        timeout_exc_factory=SourceCallTimeout if call_deadline is not None else None,
+    ):
+        with baostock_socket_io_guard(
+            deadline=call_deadline,
+            cancel_event=cancel_event,
+            register_cancel_callback=register_source_call_cancel_callback,
+        ) as io_guard:
+            _raise_if_cancelled()
+            logged_in = False
             try:
-                bs.logout()
-            except Exception:
-                pass
+                login_result = bs.login()
+                login_error_code = str(getattr(login_result, "error_code", "0") or "").strip()
+                if login_error_code not in {"", "0"}:
+                    _raise_if_cancelled()
+                    login_error_msg = getattr(login_result, "error_msg", "")
+                    raise RuntimeError(f"baostock login error {login_error_code}: {login_error_msg}")
+                logged_in = True
+                _raise_if_cancelled()
+
+                rs = bs.query_history_k_data_plus(
+                    bs_code,
+                    "date,open,high,low,close,volume,amount",
+                    start_date=start_date,
+                    end_date=end_date,
+                    frequency="d",
+                    adjustflag="2",
+                )
+                _raise_if_cancelled()
+                initial_error_code = str(getattr(rs, "error_code", "0") or "").strip()
+                if initial_error_code != "0":
+                    raise RuntimeError(
+                        f"baostock error {initial_error_code}: {getattr(rs, 'error_msg', '')}"
+                    )
+                rows = []
+                while True:
+                    _raise_if_cancelled()
+                    if not rs.next():
+                        break
+                    rows.append(rs.get_row_data())
+
+                _raise_if_cancelled()
+                check_baostock_pagination_complete(
+                    rs,
+                    transient_exc_type=RuntimeError,
+                    fatal_exc_type=RuntimeError,
+                    io_error=io_guard.io_error,
+                )
+            finally:
+                if logged_in:
+                    io_guard.enter_logout()
+                    try:
+                        bs.logout()
+                    except Exception:
+                        pass
 
     if not rows:
         raise RuntimeError(f"baostock daily history empty for {code}")
@@ -969,12 +1082,6 @@ def _to_tencent_code(code: str) -> str:
     if raw.startswith(("6", "9", "5")):
         return f"sh{raw}"
     return f"sz{raw}"
-
-
-def _is_baostock_network_outage(error_code: object, error_msg: object) -> bool:
-    code = str(error_code)
-    message = str(error_msg)
-    return code in {"10002007"} or "网络" in message or "接收" in message
 
 
 def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
@@ -1282,12 +1389,11 @@ def _compute_macd_status(close: pd.Series) -> str:
 def _compute_rsi(close: pd.Series, period: int = 14) -> float | None:
     if len(close) <= period:
         return None
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(period).mean()
-    loss = (-delta.clip(upper=0)).rolling(period).mean()
-    rs = gain / loss.replace(0, pd.NA)
-    rsi = 100 - (100 / (1 + rs))
-    value = rsi.iloc[-1]
+    # 使用 Wilder 平滑（与 TA-Lib 一致），与 stock_analyzer / alert_indicators 的 RSI 口径保持一致。
+    close = close.astype(float)
+    if not close.diff().iloc[1:].ne(0).any():
+        return None
+    value = wilder_rsi(close, period).iloc[-1]
     if pd.isna(value):
         return None
     return float(value)

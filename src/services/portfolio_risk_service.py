@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date, timedelta
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import Config, get_config
@@ -20,6 +22,13 @@ DEFENSIVE_DECISION_SIGNAL_ACTIONS = ("sell", "reduce", "alert")
 
 class PortfolioRiskService:
     """Compute portfolio risk blocks on top of replayed snapshot data."""
+
+    # Board membership rarely changes, but each lookup goes through the provider
+    # rate limiter (efinance sleeps 1.5-3s per call) and the risk endpoint builds
+    # a new service per request, so non-empty results are shared per process.
+    _BELONG_BOARDS_CACHE_TTL_SECONDS = 24 * 60 * 60
+    _belong_boards_cache_lock = Lock()
+    _belong_boards_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 
     def __init__(
         self,
@@ -419,14 +428,36 @@ class PortfolioRiskService:
         board_cache[cache_key] = "UNCLASSIFIED"
         return board_cache[cache_key]
 
+    @classmethod
+    def clear_belong_boards_cache_for_tests(cls) -> None:
+        with cls._belong_boards_cache_lock:
+            cls._belong_boards_cache.clear()
+
     def _fetch_belong_boards(self, symbol: str) -> List[Dict[str, Any]]:
+        cls = self.__class__
+        now = time.monotonic()
+        with cls._belong_boards_cache_lock:
+            cached = cls._belong_boards_cache.get(symbol)
+        if cached and cached[0] > now:
+            return [dict(item) for item in cached[1]]
+
         manager = self._get_data_manager()
         if manager is None:
             return []
         result = manager.get_belong_boards(symbol)
-        if isinstance(result, list):
-            return result
-        return []
+        if not isinstance(result, list):
+            return []
+        if result:
+            # Empty or failed lookups are not cached, so the next request retries them.
+            expires_at = time.monotonic() + cls._BELONG_BOARDS_CACHE_TTL_SECONDS
+            with cls._belong_boards_cache_lock:
+                for key in [key for key, value in cls._belong_boards_cache.items() if value[0] <= now]:
+                    cls._belong_boards_cache.pop(key, None)
+                cls._belong_boards_cache[symbol] = (
+                    expires_at,
+                    [dict(item) for item in result if isinstance(item, dict)],
+                )
+        return result
 
     @staticmethod
     def _pick_primary_board_name(boards: List[Dict[str, Any]]) -> Optional[str]:
@@ -487,16 +518,47 @@ class PortfolioRiskService:
                 "fx_stale": False,
             }
 
-        grouped: Dict[str, float] = {}
-        stale_flag = False
+        evaluated_rows: List[Tuple[Any, str, float, float, bool, str]] = []
+        valid_fx_dates_by_currency: Dict[str, List[date]] = {}
         for row in rows:
-            key = row.snapshot_date.isoformat()
-            converted, stale, _ = self.portfolio_service.convert_amount(
-                amount=float(row.total_equity or 0.0),
-                from_currency=str(row.base_currency or "CNY"),
+            equity_val = float(row.total_equity or 0.0)
+            from_curr = str(row.base_currency or "CNY").strip().upper() or "CNY"
+            converted, stale, conv_method = self.portfolio_service.convert_amount(
+                amount=equity_val,
+                from_currency=from_curr,
                 to_currency="CNY",
                 as_of_date=row.snapshot_date,
             )
+            if conv_method not in ("fallback_1_to_1", "zero"):
+                valid_fx_dates_by_currency.setdefault(from_curr, []).append(row.snapshot_date)
+            evaluated_rows.append((row, from_curr, equity_val, converted, stale, conv_method))
+
+        for dates_list in valid_fx_dates_by_currency.values():
+            dates_list.sort()
+
+        grouped: Dict[str, float] = {}
+        stale_flag = False
+        for row, from_curr, equity_val, converted, stale, conv_method in evaluated_rows:
+            key = row.snapshot_date.isoformat()
+            if conv_method == "fallback_1_to_1" and row.snapshot_date < as_of_date:
+                # Backfill missing-FX prefix snapshots with the earliest subsequent
+                # snapshot date that has a valid cached FX quote (falling back to
+                # as_of_date only if no later snapshot row has a valid quote) so
+                # later FX appreciation cannot manufacture a phantom drawdown peak.
+                later_valid_dates = valid_fx_dates_by_currency.get(from_curr, ())
+                backfill_date = next(
+                    (candidate for candidate in later_valid_dates if candidate > row.snapshot_date),
+                    as_of_date,
+                )
+                backfill_converted, _, backfill_method = self.portfolio_service.convert_amount(
+                    amount=equity_val,
+                    from_currency=from_curr,
+                    to_currency="CNY",
+                    as_of_date=backfill_date,
+                )
+                if backfill_method != "fallback_1_to_1":
+                    converted = backfill_converted
+                    stale = True
             grouped[key] = grouped.get(key, 0.0) + converted
             stale_flag = stale_flag or stale or bool(row.fx_stale)
 

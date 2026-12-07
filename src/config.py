@@ -16,12 +16,21 @@ import os
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlparse
-from dotenv import load_dotenv, dotenv_values
+from dotenv import load_dotenv as _dotenv_load_dotenv, dotenv_values
 from dataclasses import dataclass, field
 
 from src.core.config_manager import unescape_compose_sensitive_env_value
+from src.core.desktop_runtime import (
+    RESERVED_DESKTOP_SECRET_ENV_KEYS,
+    RESERVED_RUNTIME_ENV_KEYS,
+    capture_desktop_runtime_auth,
+    reset_desktop_runtime_auth,
+    resolve_dotenv_variables,
+)
+
+load_dotenv = _dotenv_load_dotenv
 from src.report_language import (
     is_supported_report_language_value,
     normalize_report_language,
@@ -121,7 +130,11 @@ _FALLBACK_LITELLM_MODEL_PROVIDERS = _MANAGED_LITELLM_KEY_PROVIDERS | set(SUPPORT
 }
 _FALSEY_ENV_VALUES = {"0", "false", "no", "off"}
 PROMPT_CACHE_DIAGNOSTICS_LEVELS = {"off", "basic", "debug"}
-SUPPORTED_AGENT_BACKENDS = {"auto", "litellm", "codex_app_server"}
+SUPPORTED_AGENT_BACKENDS = {"auto", "litellm"}
+AGENT_BACKEND_REMOVED_MESSAGE = (
+    "Codex App Server 问股后端已移除。请在 Agent 设置中主动改为默认执行方式，并配置所需模型来源。"
+    "独立 Codex CLI 普通报告不受本项移除影响。"
+)
 TICKFLOW_KLINE_ADJUST_VALUES = {"none", "forward", "backward", "forward_additive", "backward_additive"}
 # 沪深300 / 中证500 / 创业板 / 红利低波 / 纳指 / 黄金；防守资产为货币 ETF
 DEFAULT_ETF_ROTATION_POOL = ("510300", "510500", "159915", "512890", "513100", "518880")
@@ -134,13 +147,23 @@ MODELFLARE_LLM_BASE_URL_DEFAULT = "https://modelflare.dev/v1"
 MODELFLARE_LLM_MODEL_DEFAULT = "openai/gpt-6.1-sol"
 
 
+def _safe_urlparse(value: Optional[str]):
+    """Parse a URL without raising ValueError on malformed bracketed hosts or invalid ports."""
+    try:
+        parsed = urlparse((value or "").strip())
+        _ = parsed.port
+        return parsed
+    except ValueError:
+        return None
+
+
 def _has_ntfy_topic_endpoint(value: Optional[str]) -> bool:
     """Return whether an ntfy URL points at a concrete topic endpoint."""
     raw_url = (value or "").strip()
     if not raw_url:
         return False
-    parsed = urlparse(raw_url)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    parsed = _safe_urlparse(raw_url)
+    if parsed is None or parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return False
     return any(unquote(segment).strip() for segment in parsed.path.split("/") if segment)
 
@@ -150,8 +173,8 @@ def _has_gotify_base_url(value: Optional[str]) -> bool:
     raw_url = (value or "").strip().rstrip("/")
     if not raw_url:
         return False
-    parsed = urlparse(raw_url)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    parsed = _safe_urlparse(raw_url)
+    if parsed is None or parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return False
     if parsed.query or parsed.fragment:
         return False
@@ -436,44 +459,33 @@ def is_supported_llm_channel_api_surface_value(value: Optional[str]) -> bool:
     return not canonical or canonical in SUPPORTED_LLM_CHANNEL_API_SURFACES
 
 
-@lru_cache(maxsize=1)
-def get_litellm_model_providers() -> frozenset[str]:
-    """Return provider identifiers from the installed LiteLLM routing enum.
+def get_recognized_llm_model_providers() -> frozenset[str]:
+    """Return the repository-maintained set of recognized provider routing prefixes.
 
-    LiteLLM adds direct providers independently of this repository. Loading
-    its enum keeps channel validation aligned with the actual router instead
-    of relying on a permanently incomplete local allow-list. The fallback is
-    only for lightweight test stubs or a broken optional import; a production
-    installation gets the complete provider set from its pinned LiteLLM.
+    Used strictly for distinguishing provider routing prefixes (e.g. ``openai/``,
+    ``anthropic/``, ``gemini/``, ``azure/``, ``vertex_ai/``) from opaque relay org
+    namespaces (e.g. ``Qwen/``, ``deepseek-ai/``). Actual execution support is
+    validated separately by :func:`src.llm.native_resolve.resolve_deployment`.
     """
-    providers = set(_FALLBACK_LITELLM_MODEL_PROVIDERS)
-    try:
-        from litellm.types.utils import LlmProviders
+    from src.llm.native_resolve import CANONICAL_LITELLM_PROVIDERS
 
-        providers.update(
-            str(provider.value).strip().lower()
-            for provider in LlmProviders
-            if str(getattr(provider, "value", "")).strip()
-        )
-    except (ImportError, AttributeError, TypeError):
-        logger.debug("LiteLLM provider metadata unavailable; using the compatibility fallback")
-    return frozenset(providers)
+    return frozenset(_FALLBACK_LITELLM_MODEL_PROVIDERS | CANONICAL_LITELLM_PROVIDERS)
 
 
 def get_explicit_llm_channel_model_provider(model: str) -> str:
-    """Return the explicit LiteLLM provider prefix, if the model has one.
+    """Return the explicit provider routing prefix, if the model has one.
 
     A slash alone does not establish a provider: OpenAI-compatible gateways
     commonly expose provider-owned IDs such as ``Qwen/Qwen3`` or
-    ``deepseek-ai/DeepSeek-V3``. Only prefixes understood as LiteLLM providers
-    are treated as routing declarations.
+    ``deepseek-ai/DeepSeek-V3``. Only recognized provider prefixes are treated
+    as routing declarations.
     """
     normalized_model = (model or "").strip()
     if "/" not in normalized_model:
         return ""
     raw_prefix = normalized_model.split("/", 1)[0].lower()
     canonical_prefix = canonicalize_llm_channel_protocol(raw_prefix)
-    providers = get_litellm_model_providers()
+    providers = get_recognized_llm_model_providers()
     if raw_prefix in providers:
         return raw_prefix
     if canonical_prefix in providers:
@@ -482,19 +494,22 @@ def get_explicit_llm_channel_model_provider(model: str) -> str:
 
 
 def apply_litellm_api_surface(model: str, api_surface: Optional[str]) -> str:
-    """Encode an explicit API surface in a LiteLLM wire model.
+    """Encode an explicit API surface in a normalized wire model.
 
-    LiteLLM's ``provider/responses/model`` convention keeps the public Router
-    alias stable while letting ``completion()`` bridge messages, streaming,
-    tools, responses, and usage through the provider's Responses endpoint.
+    For ``openai/<model>``, encodes ``openai/responses/<model>`` so legacy and native
+    callers share one wire marker. For ``azure/<deployment>`` and ``azure_ai/<model>``,
+    preserves the provider prefix intact so ``api_surface="responses"`` resolves to
+    ``/openai/v1/responses`` with the deployment name in JSON body ``model``.
     """
     normalized_model = (model or "").strip()
     if not normalized_model or normalize_llm_channel_api_surface(api_surface) != "responses":
         return normalized_model
     provider = get_explicit_llm_channel_model_provider(normalized_model)
+    if provider in {"azure", "azure_ai"}:
+        return normalized_model
     if provider != "openai":
         raise ValueError(
-            "Responses API surface requires a normalized openai/<model> route; "
+            "Responses API surface requires a normalized openai/<model> or azure/<deployment> route; "
             f"got {normalized_model!r}"
         )
     provider, remainder = normalized_model.split("/", 1)
@@ -508,9 +523,131 @@ def resolve_llm_channel_base_url(channel_name: str, base_url: Optional[str]) -> 
     explicit = (base_url or "").strip()
     if explicit:
         return explicit
-    if channel_name.strip().lower() == "modelflare":
+    lower_name = channel_name.strip().lower()
+    if lower_name == "modelflare":
         return MODELFLARE_LLM_BASE_URL_DEFAULT
+    if lower_name == "anspire":
+        return (os.getenv("ANSPIRE_LLM_BASE_URL") or ANSPIRE_LLM_BASE_URL_DEFAULT).strip()
     return ""
+
+
+_VERIFIED_BLANK_BASE_URL_PROTOCOLS: frozenset[str] = frozenset(
+    {
+        "anthropic",
+        "gemini",
+        "vertex_ai",
+        "deepseek",
+        "ollama",
+        "ollama_chat",
+    }
+)
+
+_VERIFIED_BLANK_BASE_URL_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "anthropic",
+        "gemini",
+        "vertex_ai",
+        "vertex_ai_beta",
+        "bedrock",
+        "bedrock_mantle",
+        "sagemaker",
+        "sagemaker_chat",
+        "sagemaker_nova",
+        "deepseek",
+        "ollama",
+        "ollama_chat",
+        "minimax",
+        "moonshot",
+        "dashscope",
+        "zai",
+        "zhipu",
+        "groq",
+        "xai",
+        "together_ai",
+        "fireworks_ai",
+        "mistral",
+        "perplexity",
+        "cerebras",
+        "deepinfra",
+        "cohere",
+        "cohere_chat",
+        "openrouter",
+        "modelflare",
+        "anspire",
+    }
+)
+
+
+def channel_requires_explicit_base_url(
+    channel_name: str,
+    protocol: Optional[str],
+    models: Optional[Sequence[str]] = None,
+) -> bool:
+    """Return True unless the channel resolves to a verified provider with a default endpoint.
+
+    Positive allowlist: blank ``base_url`` is permitted ONLY when the channel has
+    a named default base (``modelflare``, ``anspire``), uses a verified non-OpenAI
+    protocol (``anthropic``, ``gemini``, ``vertex_ai``, ``deepseek``, ``ollama``),
+    targets official OpenAI (``openai*`` channel name, or built-in ``primary``/
+    ``secondary`` slots when every declared model is an explicit direct
+    ``openai/<model>``), or every declared model explicitly names a verified
+    non-OpenAI provider prefix (e.g. ``minimax/...``, ``anthropic/...``,
+    ``openrouter/...``). All other channels (``custom*``, ``my_proxy``,
+    ``requesty*``, ``x6ai*``, ``openrouter*`` with bare models, ``local*``, etc.)
+    require an explicit ``base_url`` so credentials are never dispatched to
+    ``api.openai.com`` by accident.
+    """
+    lower_name = (channel_name or "").strip().lower()
+    if not lower_name:
+        return False
+    if resolve_llm_channel_base_url(lower_name, ""):
+        return False
+    base_name = re.sub(r"[_-]?\d+$", "", lower_name)
+
+    model_list = [str(m).strip() for m in (models or ()) if str(m).strip()]
+    resolved_protocol = resolve_llm_channel_protocol(
+        protocol,
+        base_url="",
+        models=model_list or None,
+        channel_name=lower_name,
+    )
+    if resolved_protocol in _VERIFIED_BLANK_BASE_URL_PROTOCOLS:
+        return False
+
+    # Official OpenAI channel (openai, openai2, openai_main, etc.) defaults to api.openai.com.
+    if base_name == "openai" or lower_name.startswith("openai_"):
+        return False
+
+    # Built-in generic slots (primary/secondary) may omit base_url for official OpenAI
+    # ONLY when protocol is blank or openai AND every declared model explicitly starts
+    # with "openai/" and names a non-empty direct OpenAI model (e.g. openai/gpt-4o-mini).
+    if (
+        base_name in {"primary", "secondary"}
+        and resolved_protocol in {"", "openai"}
+        and model_list
+        and all(
+            get_explicit_llm_channel_model_provider(m) == "openai"
+            and bool(m.split("/", 1)[1].strip())
+            and "/" not in m.split("/", 1)[1]
+            for m in model_list
+        )
+    ):
+        return False
+
+    # Allow blank base_url when channel name itself is a verified non-OpenAI cloud provider
+    # whose explicit model prefix matches a verified default provider (e.g. minimax/MiniMax-M1).
+    if model_list:
+        explicit_providers = [
+            get_explicit_llm_channel_model_provider(m)
+            for m in model_list
+        ]
+        if all(
+            provider and provider in _VERIFIED_BLANK_BASE_URL_PROVIDERS
+            for provider in explicit_providers
+        ):
+            return False
+
+    return True
 
 
 def resolve_llm_channel_names(config_map: Mapping[str, str]) -> str:
@@ -558,6 +695,23 @@ def resolve_llm_channel_models(
     ))
 
 
+def _is_legacy_blank_protocol_openai_gateway_base_url(base_url: Optional[str]) -> bool:
+    """Preserve blank-PROTOCOL OpenAI-compatible routing for legacy Requesty/x6.ai/OpenRouter gateways."""
+    if not is_custom_openai_compatible_base_url(base_url):
+        return False
+    parsed = _safe_urlparse((base_url or "").strip())
+    if parsed is None:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return (
+        hostname == "requesty.ai"
+        or hostname.endswith(".requesty.ai")
+        or hostname == "api.x6.ai"
+        or hostname == "openrouter.ai"
+        or hostname.endswith(".openrouter.ai")
+    )
+
+
 def resolve_llm_channel_protocol(
     protocol: Optional[str],
     *,
@@ -570,11 +724,26 @@ def resolve_llm_channel_protocol(
     if explicit in SUPPORTED_LLM_CHANNEL_PROTOCOLS:
         return explicit
 
-    # Requesty is OpenAI-compatible; its vendor/model IDs (anthropic/...,
-    # vertex/...) are not LiteLLM protocol declarations.
-    if is_requesty_gateway_base_url(base_url):
+    # Backward compatibility: legacy Requesty / x6.ai configs omitted
+    # LLM_<NAME>_PROTOCOL while listing vendor/model IDs (anthropic/...,
+    # gemini/..., vertex/...). Preserve OpenAI-compatible routing so those
+    # existing .env setups require zero migration.
+    if _is_legacy_blank_protocol_openai_gateway_base_url(base_url):
         return "openai"
 
+    # Infer from explicit channel name first (e.g. "anthropic", "gemini",
+    # "deepseek", "ollama") so custom reverse-proxy Base URLs on named
+    # protocol channels preserve their native protocol.
+    if channel_name:
+        name_protocol = canonicalize_llm_channel_protocol(channel_name)
+        if name_protocol in SUPPORTED_LLM_CHANNEL_PROTOCOLS:
+            return name_protocol
+
+    # Preserve canonical provider prefixes on blank-protocol channels (e.g.
+    # anthropic/..., gemini/..., deepseek/..., ollama/...) so reverse-proxy
+    # channels without an explicit PROTOCOL keep their native protocol.
+    # Channels that want opaque slash-containing model IDs over an OpenAI
+    # relay set PROTOCOL=openai explicitly (e.g. Custom Relay preset).
     for model in models or []:
         if "/" not in model:
             continue
@@ -582,58 +751,198 @@ def resolve_llm_channel_protocol(
         if prefix in SUPPORTED_LLM_CHANNEL_PROTOCOLS:
             return prefix
 
-    # Infer from channel name (e.g. "deepseek" -> deepseek, "gemini" -> gemini)
-    if channel_name:
-        name_protocol = canonicalize_llm_channel_protocol(channel_name)
-        if name_protocol in SUPPORTED_LLM_CHANNEL_PROTOCOLS:
-            return name_protocol
-
     if base_url:
-        parsed = urlparse(base_url)
-        if parsed.hostname in {"127.0.0.1", "localhost", "0.0.0.0"}:
-            # Default to openai for local servers (vLLM, LM Studio, LocalAI, etc.).
-            # Ollama users should set PROTOCOL=ollama explicitly or name the channel "ollama".
-            return "openai"
+        parsed = _safe_urlparse(base_url)
+        if parsed is not None:
+            hostname = (parsed.hostname or "").lower()
+            path = (parsed.path or "").strip().rstrip("/").lower()
+            if hostname == "api.anthropic.com" or hostname.endswith(".anthropic.com") or path.endswith("/messages"):
+                return "anthropic"
+            if (
+                (hostname == "generativelanguage.googleapis.com" and "/openai" not in path)
+                or ":generatecontent" in path
+                or ":streamgeneratecontent" in path
+            ):
+                return "gemini"
+            if hostname == "api.deepseek.com":
+                return "deepseek"
         return "openai"
 
     return ""
 
 
-def channel_allows_empty_api_key(protocol: Optional[str], base_url: Optional[str]) -> bool:
-    """Return True when a channel can run without an API key."""
+def resolve_llm_channel_azure_auth_provider(
+    protocol: Optional[str], base_url: Optional[str], *,
+    models: Sequence[str], env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return the first model's provider if every channel model can use automatic Azure auth."""
+    if not models:
+        return None
+
+    from src.llm.native_resolve import allows_azure_default_credential
+
+    providers = [
+        get_explicit_llm_channel_model_provider(normalize_llm_channel_model(model, protocol, base_url))
+        for model in models
+    ]
+    if all(allows_azure_default_credential(provider, base_url or None, env=env) for provider in providers):
+        return providers[0]
+    return None
+
+
+def channel_allows_empty_api_key(
+    protocol: Optional[str], base_url: Optional[str], *,
+    models: Sequence[str] = (), env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True for local channels or native cloud channels with alternate authentication."""
     resolved_protocol = resolve_llm_channel_protocol(protocol, base_url=base_url)
-    if resolved_protocol == "ollama":
+    if resolved_protocol in {"ollama", "vertex_ai"}:
         return True
-    parsed = urlparse(base_url or "")
-    return parsed.hostname in {"127.0.0.1", "localhost", "0.0.0.0"}
+    if resolve_llm_channel_azure_auth_provider(resolved_protocol, base_url, models=models, env=env):
+        return True
+    parsed = _safe_urlparse(base_url)
+    return parsed is not None and parsed.hostname in {"127.0.0.1", "localhost", "0.0.0.0"}
 
 
-def is_requesty_gateway_base_url(base_url: Optional[str]) -> bool:
-    """Return whether a Base URL points at the Requesty router (any region)."""
+# Official cloud provider hosts whose canonical model prefixes (e.g. minimax/...,
+# deepseek/..., dashscope/..., moonshot/..., openrouter/...) belong to that
+# official endpoint rather than a generic third-party OpenAI-compatible relay.
+# Localhost hosts are intentionally NOT included so local vLLM/LM Studio/One-API
+# endpoints still support opaque vendor-qualified model IDs.
+_OFFICIAL_CLOUD_PROVIDER_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.openai.com",
+        "api.anthropic.com",
+        "generativelanguage.googleapis.com",
+        "api.deepseek.com",
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com",
+        "dashscope-us.aliyuncs.com",
+        "api.z.ai",
+        "open.bigmodel.cn",
+        "api.minimax.io",
+        "api.minimax.com",
+        "api.minimax.chat",
+        "api.groq.com",
+        "api.x.ai",
+        "api.together.xyz",
+        "api.fireworks.ai",
+        "api.mistral.ai",
+        "api.perplexity.ai",
+        "api.cerebras.ai",
+        "api.deepinfra.com",
+        "api.cohere.com",
+        "api.cohere.ai",
+        "aiplatform.googleapis.com",
+    }
+)
+
+# Explicit LiteLLM Cloud IAM provider prefixes that must never be wrapped as
+# ``openai/<model>`` even when paired with a custom corporate gateway/APIM URL.
+_CLOUD_IAM_NO_OPENAI_WRAP_PREFIXES: frozenset[str] = frozenset(
+    {
+        "azure",
+        "azure_ai",
+        "azure_text",
+        "sagemaker",
+        "sagemaker_chat",
+        "sagemaker_nova",
+        "vertex_ai",
+        "vertex_ai_beta",
+    }
+)
+
+
+def is_custom_openai_compatible_base_url(base_url: Optional[str]) -> bool:
+    """Return True when ``base_url`` targets a third-party or self-hosted OpenAI-compatible relay.
+
+    Uses generic endpoint semantics with zero vendor relay domain allowlists:
+    blank URLs, official cloud provider hosts (aligned with
+    ``VERIFIED_DEFAULT_PROVIDER_BASES`` and Cloud IAM endpoints), and explicit
+    native ``/messages`` or ``:generateContent`` paths return ``False``; any
+    other valid HTTP(S) endpoint (including self-hosted gateways and
+    third-party relays) returns ``True``.
+    """
     raw_url = (base_url or "").strip()
     if not raw_url:
         return False
-    try:
-        hostname = (urlparse(raw_url).hostname or "").lower()
-    except ValueError:
+    parsed = _safe_urlparse(raw_url)
+    if parsed is None:
         return False
-    return hostname == "requesty.ai" or hostname.endswith(".requesty.ai")
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return False
+    path = (parsed.path or "").strip().rstrip("/").lower()
+    if hostname in _OFFICIAL_CLOUD_PROVIDER_HOSTS:
+        return False
+    if hostname.endswith(
+        (
+            ".anthropic.com",
+            ".volces.com",
+            ".aliyuncs.com",
+            ".openai.azure.com",
+            ".cognitiveservices.azure.com",
+            ".services.ai.azure.com",
+            ".models.ai.azure.com",
+            "-aiplatform.googleapis.com",
+            ".amazonaws.com",
+        )
+    ):
+        return False
+    if path.endswith("/messages"):
+        return False
+    if ":generatecontent" in path or ":streamgeneratecontent" in path:
+        return False
+    return True
+
+
+def _is_openrouter_base_url(base_url: Optional[str]) -> bool:
+    parsed = _safe_urlparse((base_url or "").strip())
+    if parsed is None:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname == "openrouter.ai" or hostname.endswith(".openrouter.ai")
+
+
+def normalize_legacy_openai_model(model: str, openai_base_url: Optional[str] = None) -> str:
+    """Normalize legacy ``OPENAI_MODEL`` for both official OpenAI and custom relay ``OPENAI_BASE_URL``."""
+    normalized = (model or "").strip()
+    if not normalized:
+        return normalized
+    if "/" not in normalized:
+        return f"openai/{normalized}"
+    raw_prefix = normalized.split("/", 1)[0].strip().lower()
+    if (
+        is_custom_openai_compatible_base_url(openai_base_url)
+        and raw_prefix != "openai"
+        and raw_prefix not in _CLOUD_IAM_NO_OPENAI_WRAP_PREFIXES
+        and not (raw_prefix == "openrouter" and _is_openrouter_base_url(openai_base_url))
+    ):
+        return f"openai/{normalized}"
+    return normalized
 
 
 def route_discovered_llm_model(model_id: str, base_url: Optional[str]) -> str:
-    """Return the saved channel value for an ID listed by a gateway ``/models``.
+    """Return the saved channel value for an ID listed by an endpoint's ``/models``.
 
-    Requesty lists ``vendor/model`` IDs (``openai/gpt-4o-mini``,
-    ``anthropic/claude-sonnet-4-6``, ``vertex/claude-sonnet-4-5``) and managed
-    policy IDs without a slash. The vendor segment collides with LiteLLM
-    provider names, so the saved value carries the OpenAI-compatible gateway
-    route once (``openai/openai/gpt-4o-mini``); LiteLLM strips that layer and
-    sends the full Requesty ID unchanged.
+    Custom OpenAI-compatible relays accept raw model IDs (``gpt-6.1-terra``,
+    ``Qwen/Qwen3-235B``, ``anthropic/claude-sonnet-4-6``) without an ``openai/``
+    prefix because ``normalize_llm_channel_model()`` automatically wraps opaque
+    relay IDs at runtime. The only collision is a relay-returned ID that literally
+    starts with ``openai/`` (e.g. ``openai/gpt-4o-mini``): prepending one outer
+    ``openai/`` layer ensures both native and LiteLLM transports strip only the
+    outer route prefix and send ``openai/gpt-4o-mini`` verbatim.
     """
     normalized_id = (model_id or "").strip()
-    if not normalized_id or not is_requesty_gateway_base_url(base_url):
+    if not normalized_id or not is_custom_openai_compatible_base_url(base_url):
         return normalized_id
-    return f"openai/{normalized_id}"
+    if "/" in normalized_id and normalized_id.split("/", 1)[0].strip().lower() == "openai":
+        return f"openai/{normalized_id}"
+    return normalized_id
 
 
 def normalize_llm_channel_model(model: str, protocol: Optional[str], base_url: Optional[str] = None) -> str:
@@ -647,12 +956,18 @@ def normalize_llm_channel_model(model: str, protocol: Optional[str], base_url: O
     if (
         "/" in normalized_model
         and resolved_protocol == "openai"
-        and is_requesty_gateway_base_url(base_url)
+        and is_custom_openai_compatible_base_url(base_url)
         and normalized_model.split("/", 1)[0].lower() != "openai"
+        and normalized_model.split("/", 1)[0].lower() not in _CLOUD_IAM_NO_OPENAI_WRAP_PREFIXES
+        and not (
+            normalized_model.split("/", 1)[0].lower() == "openrouter"
+            and _is_openrouter_base_url(base_url)
+        )
     ):
-        # Requesty vendor IDs such as anthropic/... or vertex/... must stay
-        # intact behind the OpenAI-compatible gateway route instead of being
-        # read as LiteLLM direct providers.
+        # Any custom-BASE_URL OpenAI-compatible relay (including OpenRouter) treats
+        # slash-containing model IDs (e.g. anthropic/..., vertex/..., Qwen/...) as
+        # opaque wire model IDs behind the OpenAI-compatible route. Already-saved
+        # openai/<model> (and openrouter/<model> on openrouter.ai) stay untouched.
         return f"openai/{normalized_model}"
 
     if "/" in normalized_model:
@@ -663,7 +978,7 @@ def normalize_llm_channel_model(model: str, protocol: Optional[str], base_url: O
         raw_prefix, remainder = normalized_model.split("/", 1)
         prefix = raw_prefix.lower()
         canonical_prefix = canonicalize_llm_channel_protocol(prefix)
-        providers = get_litellm_model_providers()
+        providers = get_recognized_llm_model_providers()
         if prefix in providers:
             return normalized_model
         if canonical_prefix in providers:
@@ -703,7 +1018,11 @@ def find_incompatible_llm_channel_models(
     incompatible: List[str] = []
     for model in models:
         normalized_model = normalize_llm_channel_model(model, resolved_protocol, base_url)
-        if normalized_model and get_explicit_llm_channel_model_provider(normalized_model) != "openai":
+        if normalized_model and get_explicit_llm_channel_model_provider(normalized_model) not in {
+            "openai",
+            "azure",
+            "azure_ai",
+        }:
             incompatible.append(model)
     return incompatible
 
@@ -753,6 +1072,43 @@ def get_configured_llm_models(model_list: List[Dict[str, Any]]) -> List[str]:
         seen.add(name)
         models.append(name)
     return models
+
+
+def derive_default_litellm_fallback_models(
+    litellm_model: str,
+    llm_model_list: List[Dict[str, Any]],
+    *,
+    blocks_legacy_fallback: bool = False,
+    gemini_model_fallback: str = "gemini-3.5-flash-lite",
+) -> List[str]:
+    """Derive implicit fallback models when ``LITELLM_FALLBACK_MODELS`` is unset.
+
+    Shared by :meth:`Config._load_from_env` and save-time validation in
+    :class:`src.services.system_config_service.SystemConfigService` so both
+    follow the exact same route-vs-legacy fallback semantics:
+
+    - When non-legacy router routes exist (YAML or ``LLM_CHANNELS``), fall back
+      to the remaining configured routes after *litellm_model*.
+    - Otherwise, when legacy fallback is not blocked and *litellm_model* is a
+      legacy ``gemini/`` model, fall back to *gemini_model_fallback* (prefixed
+      with ``gemini/`` when needed).
+    """
+    primary = (litellm_model or "").strip()
+    route_models = get_configured_llm_models(llm_model_list)
+    if route_models:
+        if not primary:
+            return []
+        seen = {primary}
+        return [
+            model
+            for model in route_models
+            if model not in seen and not seen.add(model)  # type: ignore[func-returns-value]
+        ]
+
+    fallback_raw = (gemini_model_fallback or "").strip()
+    if not blocks_legacy_fallback and primary.startswith("gemini/") and fallback_raw:
+        return [f"gemini/{fallback_raw}" if "/" not in fallback_raw else fallback_raw]
+    return []
 
 
 def resolve_litellm_wire_model(
@@ -933,7 +1289,11 @@ def setup_env(override: bool = False):
                   Default is False to preserve behavior on initial load where
                   system environment variables take precedence.
     """
+    capture_desktop_runtime_auth()
     Config._capture_bootstrap_runtime_env_overrides()
+    from src.utils.mini_racer_guard import ensure_mini_racer_thread_safety
+
+    ensure_mini_racer_thread_safety()
     # src/config.py -> src/ -> root
     env_file = os.getenv("ENV_FILE")
     if env_file:
@@ -944,12 +1304,31 @@ def setup_env(override: bool = False):
     preexisting_compose_sensitive_keys = {
         key for key in compose_sensitive_keys if key in os.environ
     }
-    load_dotenv(dotenv_path=env_path, override=override)
-    try:
-        raw_env_values = dotenv_values(env_path, interpolate=False)
-    except Exception as exc:  # pragma: no cover - defensive branch
-        logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
-        return
+    if load_dotenv is not _dotenv_load_dotenv:
+        load_dotenv(dotenv_path=env_path, override=override)
+        try:
+            raw_env_values = dotenv_values(env_path, interpolate=False)
+        except Exception as exc:  # pragma: no cover - defensive branch
+            logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
+            return
+    else:
+        try:
+            raw_env_values = dotenv_values(env_path, interpolate=False) if env_path.exists() else {}
+        except Exception as exc:  # pragma: no cover - defensive branch
+            logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
+            return
+        resolved_env_values = resolve_dotenv_variables(
+            raw_env_values,
+            override=override,
+            excluded_env_keys=RESERVED_DESKTOP_SECRET_ENV_KEYS,
+            excluded_file_keys=RESERVED_RUNTIME_ENV_KEYS,
+        )
+        for env_key, env_value in resolved_env_values.items():
+            if env_value is None:
+                continue
+            if env_key in os.environ and not override:
+                continue
+            os.environ[env_key] = env_value
 
     key = "CUSTOM_WEBHOOK_BODY_TEMPLATE"
     if key in raw_env_values and (
@@ -983,6 +1362,8 @@ class Config:
 
     # === 数据源 API Token ===
     tushare_token: Optional[str] = None
+    tickplus_api_key: Optional[str] = None
+    tickplus_priority: int = 0
     tickflow_api_key: Optional[str] = None
     tickflow_kline_adjust: str = "none"
     tickflow_priority: int = 2
@@ -1010,12 +1391,13 @@ class Config:
     # === AI 分析配置 ===
     generation_backend: str = LITELLM_BACKEND_ID
     generation_fallback_backend: str = LITELLM_BACKEND_ID
+    llm_transport_mode: str = "native"
     generation_backend_timeout_seconds: int = DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS
     generation_backend_max_output_bytes: int = DEFAULT_LOCAL_CLI_MAX_OUTPUT_BYTES
     generation_backend_max_concurrency: int = DEFAULT_GENERATION_BACKEND_MAX_CONCURRENCY
     local_cli_backend_max_concurrency: int = DEFAULT_LOCAL_CLI_BACKEND_MAX_CONCURRENCY
     opencode_cli_model: str = ""
-    # LiteLLM unified model config (provider/model format, e.g. gemini/gemini-3.1-pro-preview)
+    # LiteLLM unified model config (provider/model format, e.g. gemini/gemini-4-hydrogen)
     litellm_model: str = ""  # Primary model; must include provider prefix when set explicitly
     litellm_fallback_models: List[str] = field(default_factory=list)  # Cross-model fallback list
 
@@ -1054,8 +1436,8 @@ class Config:
 
     # Legacy single-key fields (kept for backward compatibility; gemini_api_keys[0] when set)
     gemini_api_key: Optional[str] = None
-    gemini_model: str = "gemini-3.1-pro-preview"  # 主模型
-    gemini_model_fallback: str = "gemini-3-flash-preview"  # 备选模型
+    gemini_model: str = "gemini-4-hydrogen"  # 主模型
+    gemini_model_fallback: str = "gemini-3.5-flash-lite"  # 备选模型
     gemini_temperature: float = 0.7  # 温度参数（0.0-2.0，控制输出随机性，默认0.7）
 
     # Gemini API 请求配置（防止 429 限流）
@@ -1065,20 +1447,20 @@ class Config:
 
     # Anthropic Claude API（备选，当 Gemini 不可用时使用）
     anthropic_api_key: Optional[str] = None
-    anthropic_model: str = "claude-sonnet-4-6"  # Claude model name
+    anthropic_model: str = "claude-sonnet-5-5"  # Claude model name
     anthropic_temperature: float = 0.7  # Anthropic temperature (0.0-1.0, default 0.7)
     anthropic_max_tokens: int = 8192  # Max tokens for Anthropic responses
 
     # OpenAI 兼容 API（备选，当 Gemini/Anthropic 不可用时使用）
     openai_api_key: Optional[str] = None
     openai_base_url: Optional[str] = None  # 如: https://api.openai.com/v1
-    openai_model: str = "gpt-5.5"  # OpenAI 兼容模型名称
+    openai_model: str = "gpt-6.2-sol"  # OpenAI 兼容模型名称
     openai_vision_model: Optional[str] = None  # Deprecated: use VISION_MODEL instead
     openai_temperature: float = 0.7  # OpenAI 温度参数（0.0-2.0，默认0.7）
 
     # === Vision 配置 ===
     # VISION_MODEL: litellm model string used for image understanding calls.
-    # Fallback chain: VISION_MODEL → OPENAI_VISION_MODEL → gemini/gemini-2.0-flash
+    # Fallback chain: VISION_MODEL → OPENAI_VISION_MODEL → gemini/gemini-4-hydrogen
     vision_model: str = ""
     # VISION_PROVIDER_PRIORITY: comma-separated provider order for Vision fallback.
     vision_provider_priority: str = "gemini,anthropic,openai"
@@ -1136,6 +1518,7 @@ class Config:
     agent_action_tool_timeout_s: float = 0.0
     agent_skill_concurrency: int = 3
     agent_risk_override: bool = True  # Allow risk agent to veto buy signals
+    agent_debate_enabled: bool = False  # Opt-in conditional Bull/Bear evidence debate on disagreement or high-conviction buy
     agent_deep_research_budget: int = 30000  # Max token budget for deep research
     agent_deep_research_timeout: int = 180  # Max seconds for /research command before returning timeout
     agent_memory_enabled: bool = False  # Enable memory & calibration system
@@ -1250,8 +1633,8 @@ class Config:
     pushplus_token: Optional[str] = None  # PushPlus Token
     pushplus_topic: Optional[str] = None  # PushPlus 群组编码（一对多推送）
 
-    # Server酱3 推送配置
-    serverchan3_sendkey: Optional[str] = None  # Server酱3 SendKey
+    # Server酱 推送配置（兼容 Max / Server酱³ / Turbo）
+    serverchan3_sendkey: Optional[str] = None  # Server酱 SendKey（支持 scx- / sctp / SCT 前缀）
 
     # 分析间隔时间（秒）- 用于避免API限流
     analysis_delay: float = 0.0  # 个股分析与大盘分析之间的延迟
@@ -1292,7 +1675,7 @@ class Config:
     backtest_enabled: bool = True
     backtest_eval_window_days: int = 10
     backtest_min_age_days: int = 14
-    backtest_engine_version: str = "v1"
+    backtest_engine_version: str = "v1.2"
     backtest_neutral_band_pct: float = 2.0
 
     # === ETF 轮动配置（仅 --etf-rotation 使用）===
@@ -1304,6 +1687,9 @@ class Config:
     etf_rotation_switch_buffer_pct: float = 2.0
     etf_rotation_cost_bps: float = 10.0
     etf_rotation_backtest_years: int = 8
+    etf_rotation_scoring_mode: str = "return"
+    etf_rotation_weighting: str = "equal"
+    etf_rotation_vol_lookback_days: int = 20
     
     # === 日志配置 ===
     log_dir: str = "./logs"  # 日志文件目录
@@ -1311,6 +1697,7 @@ class Config:
     
     # === 系统配置 ===
     max_workers: int = 3  # 低并发防封禁
+    per_stock_timeout_seconds: int = 300  # 单股超时隔离上限（秒，0 表示不限时）
     debug: bool = False
     http_proxy: Optional[str] = None  # HTTP 代理 (例如: http://127.0.0.1:10809)
     https_proxy: Optional[str] = None # HTTPS 代理
@@ -1320,10 +1707,20 @@ class Config:
     schedule_time: str = "18:00"              # 每日推送时间（HH:MM 格式）
     schedule_times: List[str] = field(default_factory=lambda: ["18:00"])
     schedule_run_immediately: bool = True     # 启动时是否立即执行一次
+    # 定时模式启动立即执行的当日去重开关：当天已有成功全量分析记录时跳过启动补跑；
+    # 设为 false 可完全旁路该行为（回到上游"每次启动都立即执行"的现状）
+    schedule_startup_dedup: bool = True
     run_immediately: bool = True              # 启动时是否立即执行一次（非定时模式）
     market_review_enabled: bool = True        # 是否启用大盘复盘
     daily_market_context_enabled: bool = True   # 是否将大盘环境摘要用于个股分析 Prompt 与保守护栏
-    # 大盘复盘市场区域：cn(A股)、hk(港股)、us(美股)、jp(日股)、kr(韩股)、both(全部市场)
+    # 跨资产外围上下文（Issue #1910）：默认关闭（opt-in），显式开启后才注入低敏摘要；
+    # 不配置时分析主流程零行为差异
+    cross_asset_context_enabled: bool = False
+    # 跨资产上下文单次组装总预算（秒）；超时未取到的资产组记 error=timeout，不影响主分析
+    cross_asset_context_timeout_seconds: int = 8
+    # 收盘数据 stale 判定天数（指数/利率按交易日+1 自然日判定）
+    cross_asset_context_stale_days: int = 2
+    # 大盘复盘市场区域：cn(A股)、hk(港股)、us(美股)、jp(日股)、kr(韩股)、tw(台股)、au(澳股)、both(全部七个市场)
     market_review_region: str = "cn"
     # 深度复盘结构：deep_limitup_cn（八章涨停复盘）/ legacy（老模板链路）
     market_review_structure: str = "deep_limitup_cn"
@@ -1417,6 +1814,16 @@ class Config:
     wecom_token: Optional[str] = None               # 回调 Token
     wecom_encoding_aes_key: Optional[str] = None    # 消息加解密密钥
     wecom_agent_id: Optional[str] = None            # 应用 AgentId
+
+    # 企业微信智能机器人（WebSocket 长连接模式，Issue #755 Phase 1，默认关）
+    wecom_aibot_enabled: bool = False               # 是否启用长连接模式（无需公网IP）
+    wecom_aibot_bot_id: Optional[str] = None        # 智能机器人 Bot ID
+    wecom_aibot_secret: Optional[str] = None        # 长连接专用 Secret
+    wecom_aibot_reply_stream: bool = False          # 是否用 stream 流式回复（默认关）
+    # 企微智能机器人主动推送（Issue #755 Phase 2，默认关）：分析报告经通知
+    # 体系推送到指定会话；需长连接已启用且凭据齐备
+    wecom_aibot_push_enabled: bool = False          # 是否启用主动推送渠道（默认关）
+    wecom_aibot_push_chat_id: Optional[str] = None  # 推送目标会话 chatid（单聊=用户 userid，群聊=群 ID）
     
     # Telegram 机器人 - 已有 telegram_bot_token, telegram_chat_id
     telegram_webhook_secret: Optional[str] = None   # Webhook 密钥
@@ -1438,11 +1845,18 @@ class Config:
             "SCHEDULE_TIME",
             "SCHEDULE_TIMES",
             "SCHEDULE_RUN_IMMEDIATELY",
+            # Same startup-key treatment as SCHEDULE_RUN_IMMEDIATELY: a
+            # bootstrap process env value (docker -e / compose / shell
+            # export) that differs from the persisted .env must win, while
+            # a WebUI .env edit still takes effect on reload (PR #2366).
+            "SCHEDULE_STARTUP_DEDUP",
         }
     )
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
     _BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+    _BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+    _BOOTSTRAP_PROCESS_ENV_VALUES = {}
 
     def __post_init__(self) -> None:
         _log = logging.getLogger(__name__)
@@ -1631,12 +2045,11 @@ class Config:
         # the higher-priority sources and Hermes blocking issues are known.
         litellm_model_explicit = os.getenv('LITELLM_MODEL', '').strip()
         litellm_model = litellm_model_explicit
-        inferred_legacy_deepseek_model = False
         _openai_model_env = os.getenv('OPENAI_MODEL', '').strip()
         if using_anspire_llm_legacy:
             _openai_model_name = _anspire_llm_model_env or _openai_model_env or ANSPIRE_LLM_MODEL_DEFAULT
         else:
-            _openai_model_name = _openai_model_env or 'gpt-5.5'
+            _openai_model_name = _openai_model_env or 'gpt-6.2-sol'
 
         # LITELLM_FALLBACK_MODELS: comma-separated list of fallback models
         _fallback_str = os.getenv('LITELLM_FALLBACK_MODELS', '')
@@ -1658,8 +2071,9 @@ class Config:
 
         # Priority 1: LITELLM_CONFIG (standard LiteLLM YAML config file)
         if litellm_config_path:
-            llm_model_list = cls._parse_litellm_yaml(litellm_config_path)
-            if llm_model_list:
+            parsed_yaml_models = cls._parse_litellm_yaml(litellm_config_path)
+            if get_configured_llm_models(parsed_yaml_models):
+                llm_model_list = parsed_yaml_models
                 llm_models_source = "litellm_config"
 
         # Priority 2: LLM_CHANNELS (env var based channel config)
@@ -1687,11 +2101,11 @@ class Config:
             if not litellm_model:
                 litellm_model = route_models[0]
             if not litellm_fallback_models and not litellm_fallback_models_explicit and litellm_model:
-                _seen = {litellm_model}
-                litellm_fallback_models = [
-                    model for model in route_models
-                    if model not in _seen and not _seen.add(model)  # type: ignore[func-returns-value]
-                ]
+                litellm_fallback_models = derive_default_litellm_fallback_models(
+                    litellm_model,
+                    llm_model_list,
+                    blocks_legacy_fallback=llm_blocks_legacy_fallback,
+                )
 
         # Priority 3: Legacy env vars → auto-build model_list (backward compatible).
         # This is skipped when an explicit invalid Hermes channel blocks legacy fallback.
@@ -1705,39 +2119,31 @@ class Config:
                 llm_models_source = "legacy_env"
 
             if not litellm_model:
-                _gemini_model_name = os.getenv('GEMINI_MODEL', 'gemini-3.1-pro-preview').strip()
-                _anthropic_model_name = os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-4-6').strip()
+                _gemini_model_name = os.getenv('GEMINI_MODEL', 'gemini-4-hydrogen').strip()
+                _anthropic_model_name = os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-5-5').strip()
                 if gemini_api_keys:
                     litellm_model = f'gemini/{_gemini_model_name}'
                 elif anthropic_api_keys:
                     litellm_model = f'anthropic/{_anthropic_model_name}'
                 elif deepseek_api_keys:
-                    litellm_model = 'deepseek/deepseek-chat'
-                    inferred_legacy_deepseek_model = True
+                    litellm_model = 'deepseek/deepseek-flash'
                 elif openai_api_keys:
-                    # For openai-compatible models, add prefix only if not already prefixed
-                    if '/' not in _openai_model_name:
-                        litellm_model = f'openai/{_openai_model_name}'
-                    else:
-                        litellm_model = _openai_model_name
+                    litellm_model = normalize_legacy_openai_model(
+                        _openai_model_name,
+                        openai_base_url,
+                    )
 
             if not litellm_fallback_models and not litellm_fallback_models_explicit:
                 # Backward compat: use gemini_model_fallback when primary is gemini
-                _gemini_fallback = os.getenv('GEMINI_MODEL_FALLBACK', 'gemini-3-flash-preview').strip()
-                if litellm_model.startswith('gemini/') and _gemini_fallback:
-                    _fb = f'gemini/{_gemini_fallback}' if '/' not in _gemini_fallback else _gemini_fallback
-                    litellm_fallback_models = [_fb]
-
-        if (
-            inferred_legacy_deepseek_model
-            and llm_models_source == "legacy_env"
-            and litellm_model == 'deepseek/deepseek-chat'
-        ):
-            logger.warning(
-                "Deprecation warning:\n"
-                "deepseek-chat will be deprecated on 2026-07-24,\n"
-                "please migrate to deepseek-v4-flash."
-            )
+                litellm_fallback_models = derive_default_litellm_fallback_models(
+                    litellm_model,
+                    llm_model_list,
+                    blocks_legacy_fallback=llm_blocks_legacy_fallback,
+                    gemini_model_fallback=os.getenv(
+                        'GEMINI_MODEL_FALLBACK',
+                        'gemini-3.5-flash-lite',
+                    ),
+                )
 
         generation_backend = (
             os.getenv('GENERATION_BACKEND', LITELLM_BACKEND_ID).strip().lower()
@@ -1827,15 +2233,15 @@ class Config:
         searxng_base_urls = []
         invalid_searxng_urls = []
         for u in _raw_urls:
-            p = urlparse(u)
-            if p.scheme in ('http', 'https') and p.netloc:
+            p = _safe_urlparse(u)
+            if p is not None and p.scheme in ('http', 'https') and p.netloc:
                 searxng_base_urls.append(u)
             else:
                 invalid_searxng_urls.append(u)
         if invalid_searxng_urls:
             logger.warning(
-                "SEARXNG_BASE_URLS 中存在无效 URL，已忽略: %s",
-                ", ".join(invalid_searxng_urls[:3]),
+                "Invalid URL(s) in SEARXNG_BASE_URLS ignored (count: %d)",
+                len(invalid_searxng_urls),
             )
         searxng_public_instances_enabled = parse_env_bool(
             os.getenv('SEARXNG_PUBLIC_INSTANCES_ENABLED'),
@@ -1889,6 +2295,18 @@ class Config:
                 if schedule_run_immediately_env is not None
                 else legacy_run_immediately
             )
+        # Startup-immediate run daily dedup switch (schedule mode only).
+        # Unset keeps the dedup enabled; explicit "false" restores the
+        # upstream "run on every startup" behavior.
+        schedule_startup_dedup_env = cls._resolve_env_value(
+            'SCHEDULE_STARTUP_DEDUP',
+            prefer_env_file=True,
+        )
+        schedule_startup_dedup = (
+            schedule_startup_dedup_env.lower() == 'true'
+            if schedule_startup_dedup_env is not None
+            else True
+        )
         schedule_time_value = cls._resolve_env_value(
             'SCHEDULE_TIME',
             default='18:00',
@@ -1914,6 +2332,8 @@ class Config:
             feishu_app_secret=os.getenv('FEISHU_APP_SECRET'),
             feishu_folder_token=os.getenv('FEISHU_FOLDER_TOKEN'),
             tushare_token=os.getenv('TUSHARE_TOKEN'),
+            tickplus_api_key=os.getenv('TICKPLUS_API_KEY'),
+            tickplus_priority=parse_env_int(os.getenv('TICKPLUS_PRIORITY'), 0, field_name='TICKPLUS_PRIORITY', minimum=0),
             tickflow_api_key=os.getenv('TICKFLOW_API_KEY'),
             tickflow_kline_adjust=normalize_tickflow_kline_adjust(os.getenv('TICKFLOW_KLINE_ADJUST')),
             tickflow_priority=parse_env_int(os.getenv('TICKFLOW_PRIORITY'), 2, field_name='TICKFLOW_PRIORITY', minimum=0),
@@ -1939,6 +2359,7 @@ class Config:
             ),
             generation_backend=generation_backend,
             generation_fallback_backend=generation_fallback_backend,
+            llm_transport_mode=cls._resolve_llm_transport_mode(),
             generation_backend_timeout_seconds=generation_backend_timeout_seconds,
             generation_backend_max_output_bytes=generation_backend_max_output_bytes,
             generation_backend_max_concurrency=generation_backend_max_concurrency,
@@ -1971,14 +2392,14 @@ class Config:
             openai_api_keys=openai_api_keys,
             deepseek_api_keys=deepseek_api_keys,
             gemini_api_key=os.getenv('GEMINI_API_KEY'),
-            gemini_model=os.getenv('GEMINI_MODEL', 'gemini-3.1-pro-preview'),
-            gemini_model_fallback=os.getenv('GEMINI_MODEL_FALLBACK', 'gemini-3-flash-preview'),
+            gemini_model=os.getenv('GEMINI_MODEL', 'gemini-4-hydrogen'),
+            gemini_model_fallback=os.getenv('GEMINI_MODEL_FALLBACK', 'gemini-3.5-flash-lite'),
             gemini_temperature=parse_env_float(os.getenv('GEMINI_TEMPERATURE'), 0.7, field_name='GEMINI_TEMPERATURE'),
             gemini_request_delay=parse_env_float(os.getenv('GEMINI_REQUEST_DELAY'), 2.0, field_name='GEMINI_REQUEST_DELAY', minimum=0.0),
             gemini_max_retries=parse_env_int(os.getenv('GEMINI_MAX_RETRIES'), 5, field_name='GEMINI_MAX_RETRIES', minimum=0),
             gemini_retry_delay=parse_env_float(os.getenv('GEMINI_RETRY_DELAY'), 5.0, field_name='GEMINI_RETRY_DELAY', minimum=0.0),
             anthropic_api_key=os.getenv('ANTHROPIC_API_KEY'),
-            anthropic_model=os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-4-6'),
+            anthropic_model=os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-5-5'),
             anthropic_temperature=parse_env_float(os.getenv('ANTHROPIC_TEMPERATURE'), 0.7, field_name='ANTHROPIC_TEMPERATURE'),
             anthropic_max_tokens=parse_env_int(os.getenv('ANTHROPIC_MAX_TOKENS'), 8192, field_name='ANTHROPIC_MAX_TOKENS', minimum=1),
             # AIHubmix is the preferred OpenAI-compatible provider (one key, all models, no VPN required).
@@ -1986,7 +2407,7 @@ class Config:
             # Overall provider fallback order: Gemini > Anthropic > OpenAI-compatible (incl. AIHubmix).
             # base_url is auto-set to aihubmix.com/v1 when AIHUBMIX_KEY is used and no explicit
             # OPENAI_BASE_URL override is provided.
-            # Model names match upstream (e.g. gemini-3.1-pro-preview, gpt-5.5, deepseek-v4-flash).
+            # Model names match upstream (e.g. gemini-4-hydrogen, gpt-6.2-sol, deepseek-flash).
             openai_api_key=openai_api_keys[0] if openai_api_keys else None,
             openai_base_url=openai_base_url,
             openai_model=_openai_model_name,
@@ -2046,8 +2467,8 @@ class Config:
             agent_backend=(os.getenv('AGENT_BACKEND', 'auto') or 'auto').strip().lower(),
             agent_generation_backend=agent_generation_backend,
             agent_litellm_model=agent_litellm_model,
-            agent_mode=os.getenv('AGENT_MODE', 'false').lower() == 'true',
-            _agent_mode_explicit=os.getenv('AGENT_MODE') is not None,
+            agent_mode=(os.getenv('AGENT_MODE') or '').strip().lower() == 'true',
+            _agent_mode_explicit=bool((os.getenv('AGENT_MODE') or '').strip()),
             agent_max_steps=parse_env_int(
                 os.getenv('AGENT_MAX_STEPS'),
                 AGENT_MAX_STEPS_DEFAULT,
@@ -2113,6 +2534,7 @@ class Config:
                 maximum=4,
             ),
             agent_risk_override=os.getenv('AGENT_RISK_OVERRIDE', 'true').lower() == 'true',
+            agent_debate_enabled=os.getenv('AGENT_DEBATE_ENABLED', 'false').lower() == 'true',
             agent_deep_research_budget=parse_env_int(
                 os.getenv('AGENT_DEEP_RESEARCH_BUDGET'),
                 30000,
@@ -2282,7 +2704,7 @@ class Config:
             backtest_enabled=os.getenv('BACKTEST_ENABLED', 'true').lower() == 'true',
             backtest_eval_window_days=parse_env_int(os.getenv('BACKTEST_EVAL_WINDOW_DAYS'), 10, field_name='BACKTEST_EVAL_WINDOW_DAYS', minimum=1),
             backtest_min_age_days=parse_env_int(os.getenv('BACKTEST_MIN_AGE_DAYS'), 14, field_name='BACKTEST_MIN_AGE_DAYS', minimum=1),
-            backtest_engine_version=os.getenv('BACKTEST_ENGINE_VERSION', 'v1'),
+            backtest_engine_version=os.getenv('BACKTEST_ENGINE_VERSION', 'v1.2'),
             backtest_neutral_band_pct=parse_env_float(
                 os.getenv('BACKTEST_NEUTRAL_BAND_PCT'),
                 2.0,
@@ -2314,9 +2736,21 @@ class Config:
                 os.getenv('ETF_ROTATION_BACKTEST_YEARS'), 8,
                 field_name='ETF_ROTATION_BACKTEST_YEARS', minimum=1, maximum=30,
             ),
+            etf_rotation_scoring_mode=cls._parse_etf_rotation_scoring_mode(os.getenv('ETF_ROTATION_SCORING_MODE')),
+            etf_rotation_weighting=cls._parse_etf_rotation_weighting(os.getenv('ETF_ROTATION_WEIGHTING')),
+            etf_rotation_vol_lookback_days=parse_env_int(
+                os.getenv('ETF_ROTATION_VOL_LOOKBACK_DAYS'), 20,
+                field_name='ETF_ROTATION_VOL_LOOKBACK_DAYS', minimum=2, maximum=500,
+            ),
             log_dir=os.getenv('LOG_DIR', './logs'),
             log_level=os.getenv('LOG_LEVEL', 'INFO'),
             max_workers=parse_env_int(os.getenv('MAX_WORKERS'), 3, field_name='MAX_WORKERS', minimum=1),
+            per_stock_timeout_seconds=parse_env_int(
+                os.getenv('PER_STOCK_TIMEOUT_SECONDS'),
+                300,
+                field_name='PER_STOCK_TIMEOUT_SECONDS',
+                minimum=0,
+            ),
             debug=os.getenv('DEBUG', 'false').lower() == 'true',
             config_validate_mode=os.getenv('CONFIG_VALIDATE_MODE', 'warn').lower(),
             http_proxy=os.getenv('HTTP_PROXY'),
@@ -2332,9 +2766,25 @@ class Config:
                 fallback_time=(schedule_time_value or '18:00').strip() or '18:00',
             ),
             schedule_run_immediately=schedule_run_immediately,
+            schedule_startup_dedup=schedule_startup_dedup,
             run_immediately=legacy_run_immediately,
             market_review_enabled=os.getenv('MARKET_REVIEW_ENABLED', 'true').lower() == 'true',
             daily_market_context_enabled=os.getenv('DAILY_MARKET_CONTEXT_ENABLED', 'true').lower() == 'true',
+            cross_asset_context_enabled=os.getenv('CROSS_ASSET_CONTEXT_ENABLED', 'false').lower() == 'true',
+            cross_asset_context_timeout_seconds=parse_env_int(
+                os.getenv('CROSS_ASSET_CONTEXT_TIMEOUT_SECONDS'),
+                8,
+                field_name='CROSS_ASSET_CONTEXT_TIMEOUT_SECONDS',
+                minimum=1,
+                maximum=120,
+            ),
+            cross_asset_context_stale_days=parse_env_int(
+                os.getenv('CROSS_ASSET_CONTEXT_STALE_DAYS'),
+                2,
+                field_name='CROSS_ASSET_CONTEXT_STALE_DAYS',
+                minimum=1,
+                maximum=30,
+            ),
             market_review_region=cls._parse_market_review_region(
                 os.getenv('MARKET_REVIEW_REGION', 'cn')
             ),
@@ -2367,6 +2817,14 @@ class Config:
             wecom_token=os.getenv('WECOM_TOKEN'),
             wecom_encoding_aes_key=os.getenv('WECOM_ENCODING_AES_KEY'),
             wecom_agent_id=os.getenv('WECOM_AGENT_ID'),
+            # 企业微信智能机器人（WebSocket 长连接，默认关）
+            wecom_aibot_enabled=os.getenv('WECOM_AIBOT_ENABLED', 'false').lower() == 'true',
+            wecom_aibot_bot_id=os.getenv('WECOM_AIBOT_BOT_ID'),
+            wecom_aibot_secret=os.getenv('WECOM_AIBOT_SECRET'),
+            wecom_aibot_reply_stream=os.getenv('WECOM_AIBOT_REPLY_STREAM', 'false').lower() == 'true',
+            # 企微智能机器人主动推送（Phase 2，默认关）
+            wecom_aibot_push_enabled=os.getenv('WECOM_AIBOT_PUSH_ENABLED', 'false').lower() == 'true',
+            wecom_aibot_push_chat_id=os.getenv('WECOM_AIBOT_PUSH_CHAT_ID'),
             # Telegram
             telegram_webhook_secret=os.getenv('TELEGRAM_WEBHOOK_SECRET'),
             # Discord 机器人扩展配置
@@ -2476,19 +2934,46 @@ class Config:
             _logger.warning(f"Failed to parse LITELLM_CONFIG: {e}")
             return []
 
+        if not isinstance(yaml_config, dict):
+            _logger.warning("LITELLM_CONFIG: root must be a mapping")
+            return []
         model_list = yaml_config.get('model_list', [])
         if not isinstance(model_list, list):
             _logger.warning("LITELLM_CONFIG: model_list must be a list")
             return []
 
-        # Resolve os.environ/ references in string params
+        from src.llm.transport import find_unresolved_env_var, resolve_litellm_params_env
+
+        valid_model_list: List[Dict[str, Any]] = []
         for entry in model_list:
+            if not isinstance(entry, dict):
+                continue
             params = entry.get('litellm_params', {})
-            for key in list(params.keys()):
-                val = params.get(key)
-                if isinstance(val, str) and val.startswith('os.environ/'):
-                    env_name = val.split('/', 1)[1]
-                    params[key] = os.getenv(env_name, '')
+            if params is not None and not isinstance(params, dict):
+                _logger.warning("LITELLM_CONFIG: skipping model entry with non-mapping litellm_params")
+                continue
+            raw_params = params or {}
+            unresolved_endpoint = None
+            for endpoint_key in ('base_url', 'api_base'):
+                missing_var = find_unresolved_env_var(raw_params.get(endpoint_key))
+                if missing_var is not None:
+                    unresolved_endpoint = f"{endpoint_key}:{missing_var}"
+                    break
+            resolved_params = resolve_litellm_params_env(raw_params)
+            entry = dict(entry)
+            entry['litellm_params'] = resolved_params
+            if unresolved_endpoint is not None:
+                raw_info = entry.get('model_info')
+                model_info = dict(raw_info) if isinstance(raw_info, dict) else {}
+                model_info['_dsa_unresolved_endpoint_env'] = unresolved_endpoint
+                entry['model_info'] = model_info
+            route_name = str(entry.get('model_name') or '').strip()
+            wire_model = str(resolved_params.get('model') or '').strip()
+            if not route_name and not wire_model:
+                _logger.warning("LITELLM_CONFIG: skipping model entry without model_name or litellm_params.model")
+                continue
+            valid_model_list.append(entry)
+        model_list = valid_model_list
 
         _logger.info(f"LITELLM_CONFIG: loaded {len(model_list)} model deployment(s) from {path}")
         return model_list
@@ -2512,7 +2997,7 @@ class Config:
             LLM_AIHUBMIX_API_SURFACE=chat_completions
             LLM_AIHUBMIX_BASE_URL=https://aihubmix.com/v1
             LLM_AIHUBMIX_API_KEY=sk-xxx           (or LLM_AIHUBMIX_API_KEYS=k1,k2)
-            LLM_AIHUBMIX_MODELS=gpt-5.5,claude-sonnet-4-6
+            LLM_AIHUBMIX_MODELS=gpt-6.1-sol,claude-sonnet-4-6
             LLM_AIHUBMIX_ENABLED=true
         """
         import logging
@@ -2545,6 +3030,21 @@ class Config:
                 base_url = (
                     os.getenv('ANSPIRE_LLM_BASE_URL') or ANSPIRE_LLM_BASE_URL_DEFAULT
                 ).strip() or None
+            if base_url:
+                parsed_base_url = _safe_urlparse(base_url)
+                if (
+                    parsed_base_url is None
+                    or parsed_base_url.scheme.lower() not in {"http", "https"}
+                    or not parsed_base_url.netloc
+                ):
+                    issues.append(HermesConfigIssue(
+                        f"LLM_{ch_upper}_BASE_URL",
+                        "invalid_base_url",
+                        f"LLM_{ch_upper}_BASE_URL 不是有效的 http:// 或 https:// URL。",
+                    ))
+                    blocks_legacy_fallback = True
+                    _logger.warning("LLM_%s_BASE_URL is invalid; channel skipped", ch_upper)
+                    continue
             protocol_raw = os.getenv(f'LLM_{ch_upper}_PROTOCOL', '').strip()
             if ch_lower == "anspire" and not protocol_raw:
                 protocol_raw = "openai"
@@ -2698,7 +3198,7 @@ class Config:
                     protocol or "unknown",
                 )
 
-            if not api_keys and channel_allows_empty_api_key(protocol, base_url):
+            if not api_keys and channel_allows_empty_api_key(protocol, base_url, models=models):
                 api_keys = [""]
 
             if not api_keys:
@@ -2706,6 +3206,14 @@ class Config:
                 continue
             if not models:
                 _logger.warning(f"LLM channel '{ch_name}': no models configured, skipped")
+                continue
+            if not base_url and channel_requires_explicit_base_url(ch_name, protocol, models=raw_models):
+                issues.append(HermesConfigIssue(
+                    f"LLM_{ch_upper}_BASE_URL",
+                    "missing_base_url",
+                    f"LLM channel '{ch_name}' requires an explicit BASE_URL.",
+                ))
+                _logger.warning("LLM channel '%s': missing explicit BASE_URL, skipped", ch_name)
                 continue
 
             channels.append({
@@ -2768,6 +3276,16 @@ class Config:
             )
         model_list: List[Dict[str, Any]] = []
         for ch in channels:
+            ch_name = str(ch.get("name") or "")
+            ch_base_url = str(ch.get("base_url") or "").strip()
+            ch_models = [str(m) for m in (ch.get("models") or []) if str(m).strip()]
+            if not ch_base_url and channel_requires_explicit_base_url(
+                ch_name,
+                str(ch.get("protocol") or ""),
+                models=ch_models,
+            ):
+                logger.warning("LLM channel '%s': missing explicit BASE_URL in model_list build, skipped", ch_name)
+                continue
             hermes_refs = {
                 str(ref.get("route_model") or ""): ref
                 for ref in (ch.get("model_refs") or [])
@@ -2801,8 +3319,26 @@ class Config:
                         entry["model_info"] = hermes_model_info(
                             str((model_ref or {}).get("display_model") or "")
                         )
-                    elif api_surface == "responses":
-                        entry["model_info"] = {"dsa_api_surface": "responses"}
+                    else:
+                        explicit_model_provider = get_explicit_llm_channel_model_provider(str(model_name))
+                        channel_protocol = resolve_llm_channel_protocol(
+                            ch.get("protocol"),
+                            base_url=ch.get("base_url"),
+                            models=[str(model_name)],
+                            channel_name=ch.get("name"),
+                        )
+                        effective_protocol = (
+                            explicit_model_provider
+                            if explicit_model_provider and explicit_model_provider != channel_protocol
+                            else channel_protocol
+                        )
+                        model_info: Dict[str, Any] = {}
+                        if effective_protocol:
+                            model_info["dsa_channel_protocol"] = effective_protocol
+                        if effective_protocol == "openai" or api_surface == "responses":
+                            model_info["dsa_api_surface"] = api_surface
+                        if model_info:
+                            entry["model_info"] = model_info
                     model_list.append(entry)
         return model_list
 
@@ -2965,6 +3501,32 @@ class Config:
         return default
 
     @classmethod
+    def capture_bootstrap_process_env(cls) -> None:
+        """Snapshot process-level environment variables before dotenv mutates os.environ."""
+        if cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return
+        cls._BOOTSTRAP_PROCESS_ENV_VALUES = {
+            str(key).upper(): "" if value is None else str(value)
+            for key, value in os.environ.items()
+            if str(key).upper() not in RESERVED_DESKTOP_SECRET_ENV_KEYS
+        }
+        cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = True
+
+    @classmethod
+    def get_bootstrap_process_env_value(cls, key: str) -> Optional[str]:
+        """Return the bootstrap process env value for key if captured before dotenv loaded."""
+        if not cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return None
+        return cls._BOOTSTRAP_PROCESS_ENV_VALUES.get(str(key).upper())
+
+    @classmethod
+    def has_captured_bootstrap_runtime_env_override(cls, key: str) -> bool:
+        """Return whether key has an already-captured bootstrap override without mutating state."""
+        if not cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
+            return False
+        return str(key).upper() in cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES
+
+    @classmethod
     def _capture_bootstrap_runtime_env_overrides(cls) -> None:
         """Remember process-provided runtime env overrides before dotenv mutates os.environ.
 
@@ -2981,6 +3543,7 @@ class Config:
         do **not** flag the key, so that a later ``.env`` update by WebUI can
         take effect on config reload without requiring a container restart.
         """
+        cls.capture_bootstrap_process_env()
         if cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
             return
 
@@ -3088,6 +3651,22 @@ class Config:
         logger.warning("ETF_ROTATION_REBALANCE=%r is invalid; falling back to weekly", value)
         return 'weekly'
 
+    @staticmethod
+    def _parse_etf_rotation_scoring_mode(value: Optional[str]) -> str:
+        normalized = (value or 'return').strip().lower()
+        if normalized in ('return', 'vol_adjusted', 'composite', 'trend_r2'):
+            return normalized
+        logger.warning("ETF_ROTATION_SCORING_MODE=%r is invalid; falling back to return", value)
+        return 'return'
+
+    @staticmethod
+    def _parse_etf_rotation_weighting(value: Optional[str]) -> str:
+        normalized = (value or 'equal').strip().lower()
+        if normalized in ('equal', 'inverse_vol'):
+            return normalized
+        logger.warning("ETF_ROTATION_WEIGHTING=%r is invalid; falling back to equal", value)
+        return 'equal'
+
     @classmethod
     def _parse_market_review_region(cls, value: str) -> str:
         """解析大盘复盘市场区域，非法值记录警告后回退为 cn"""
@@ -3096,7 +3675,8 @@ class Config:
             return normalized
 
         logging.getLogger(__name__).warning(
-            f"MARKET_REVIEW_REGION 配置值 '{value}' 无效，已回退为默认值 'cn'（合法值：cn / hk / us / jp / kr / both；支持逗号分隔有效值）"
+            f"Invalid MARKET_REVIEW_REGION value '{value}', falling back to default 'cn' "
+            "(valid: cn / hk / us / jp / kr / tw / au / both; comma-separated valid values supported)"
         )
         return 'cn'
 
@@ -3108,7 +3688,8 @@ class Config:
         if v in ('green_up', 'red_up'):
             return v
         logging.getLogger(__name__).warning(
-            "MARKET_REVIEW_COLOR_SCHEME 配置值 '%s' 无效，已回退为默认值 'green_up'（合法值：green_up / red_up）",
+            "Invalid MARKET_REVIEW_COLOR_SCHEME value '%s', falling back to default 'green_up' "
+            "(valid: green_up / red_up)",
             value,
         )
         return 'green_up'
@@ -3143,6 +3724,10 @@ class Config:
             # User explicitly set priority, respect it
             return explicit
 
+        if os.getenv('TICKPLUS_API_KEY', '').strip():
+            tushare = 'tushare,' if os.getenv('TUSHARE_TOKEN', '').strip() else ''
+            return f'tickplus,{tushare}{default_priority}'
+
         import logging
         logger = logging.getLogger(__name__)
         resolved = default_priority
@@ -3164,13 +3749,26 @@ class Config:
 
         return resolved
 
+    @staticmethod
+    def _resolve_llm_transport_mode() -> str:
+        from src.llm.transport import resolve_llm_transport_mode
+
+        return resolve_llm_transport_mode(os.getenv("LLM_TRANSPORT_MODE"))
+
     @classmethod
-    def reset_instance(cls) -> None:
-        """重置单例（主要用于测试）"""
+    def reset_instance(cls, *, preserve_bootstrap_process_env: bool = False) -> None:
+        """重置单例（主要用于测试；运行期热重载可保留进程启动期环境变量快照）"""
         cls._instance = None
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
         cls._BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+        if not preserve_bootstrap_process_env:
+            cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+            cls._BOOTSTRAP_PROCESS_ENV_VALUES = {}
+            reset_desktop_runtime_auth()
+        from src.llm.transport import reset_transport_cache
+
+        reset_transport_cache()
 
     def has_searxng_enabled(self) -> bool:
         """Whether SearXNG fallback is enabled via self-hosted or public mode."""
@@ -3359,22 +3957,19 @@ class Config:
                 ),
                 field="AGENT_GENERATION_BACKEND",
             ))
-        if agent_backend not in SUPPORTED_AGENT_BACKENDS:
+        if agent_backend == "codex_app_server":
+            issues.append(ConfigIssue(
+                severity="warning",
+                message=AGENT_BACKEND_REMOVED_MESSAGE,
+                field="AGENT_BACKEND",
+                code="backend_removed",
+            ))
+        elif agent_backend not in SUPPORTED_AGENT_BACKENDS:
             issues.append(ConfigIssue(
                 severity="error",
-                message=(
-                    "AGENT_BACKEND 当前支持 auto、litellm、codex_app_server。"
-                    f"已配置的值为：{agent_backend}。"
-                ),
+                message=f"AGENT_BACKEND 当前支持 auto、litellm。已配置的值为：{agent_backend}。",
                 field="AGENT_BACKEND",
                 code="capability_unsupported",
-            ))
-        if agent_backend == "codex_app_server" and self.agent_arch != "single":
-            issues.append(ConfigIssue(
-                severity="error",
-                message="Codex 本地 Agent 当前只支持单 Agent 问股，请将 AGENT_ARCH 设为 single。",
-                field="AGENT_ARCH",
-                code="unsupported_agent_arch",
             ))
         litellm_model_lower = (self.litellm_model or "").strip().lower()
         local_model_prefix = next(
@@ -3424,10 +4019,35 @@ class Config:
             ))
 
         # llm_model_list is populated for YAML / channels / managed legacy keys.
-        # Other LiteLLM-native providers (for example cohere/*) run through the
-        # direct litellm env path and therefore do not populate llm_model_list.
-        has_direct_env_model = bool(self.litellm_model) and _uses_direct_env_provider(self.litellm_model)
+        # Direct native providers (e.g. vertex_ai/*, azure/*, cohere/*, huggingface/*, ollama/*)
+        # run through the direct env resolver and therefore do not populate llm_model_list.
+        has_direct_env_model = False
+        direct_route_issue: Optional[Tuple[str, str]] = None
+        if self.litellm_model and not self.llm_model_list:
+            from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
+            from src.llm.native_types import Unsupported as _NativeUnsupported
+
+            _direct_prov = _get_litellm_provider(self.litellm_model)
+            if _uses_direct_env_provider(self.litellm_model) or _direct_prov in {"vertex_ai", "vertex_ai_beta"}:
+                _direct_res = resolve_deployment(self.litellm_model, alias=self.litellm_model)
+                if isinstance(_direct_res, _NativeUnsupported):
+                    has_direct_env_model = True
+                    direct_route_issue = (_direct_res.reason, _direct_res.detail)
+                else:
+                    _auth_err = check_deployment_auth_readiness(_direct_res)
+                    if _auth_err is None:
+                        has_direct_env_model = True
+                    else:
+                        has_direct_env_model = True
+                        direct_route_issue = _auth_err
         local_generation_backend = generation_backend in LOCAL_CLI_GENERATION_BACKEND_IDS
+        if direct_route_issue is not None and not local_generation_backend:
+            issues.append(ConfigIssue(
+                severity="error",
+                message=f"路由 '{self.litellm_model}' 配置不可用: {direct_route_issue[1]}",
+                field="LITELLM_MODEL",
+                code=direct_route_issue[0],
+            ))
         if not local_generation_backend and not self.llm_model_list and not has_direct_env_model:
             if self.litellm_config_path:
                 issues.append(ConfigIssue(
@@ -3452,9 +4072,9 @@ class Config:
                 issues.append(ConfigIssue(
                     severity="error",
                     message=(
-                        "未配置任何可用的 AI 模型接入。请至少配置 ANSPIRE_API_KEYS、"
-                        "AIHUBMIX_KEY、GEMINI_API_KEY、ANTHROPIC_API_KEY、"
-                        "OPENAI_API_KEY 或 DEEPSEEK_API_KEY 中的一个，或配置 "
+                        "未配置任何可用的 AI 模型接入。请至少配置 MODELFLARE_KEY、AIHUBMIX_KEY、"
+                        "GEMINI_API_KEY、ANTHROPIC_API_KEY、"
+                        "OPENAI_API_KEY、DEEPSEEK_API_KEY 或 ANSPIRE_API_KEYS 中的一个，或配置 "
                         "LITELLM_CONFIG / LLM_CHANNELS 可用模型渠道。"
                     ),
                     field="LITELLM_CONFIG",
@@ -3464,7 +4084,7 @@ class Config:
                 severity="info",
                 message=(
                     "尚未明确指定主模型，系统将自动从可用 API Key 推断。"
-                    "建议尽早配置主模型（格式如 gemini/gemini-3.1-pro-preview）"
+                    "建议尽早配置主模型（格式如 gemini/gemini-4-hydrogen）"
                 ),
                 field="LITELLM_MODEL",
             ))
@@ -3476,8 +4096,16 @@ class Config:
             if not model or _uses_direct_env_provider(model):
                 return True
             provider = _get_litellm_provider(model)
-            if provider in {"gemini", "vertex_ai"}:
+            if provider == "gemini":
                 return any(k and len(k) >= 8 for k in (self.gemini_api_keys or []))
+            if provider in {"vertex_ai", "vertex_ai_beta"}:
+                return bool(
+                    os.getenv("VERTEXAI_API_KEY", "").strip()
+                    or os.getenv("VERTEXAI_PROJECT", "").strip()
+                    or os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+                    or os.getenv("GCLOUD_PROJECT", "").strip()
+                    or os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+                )
             if provider == "anthropic":
                 return any(k and len(k) >= 8 for k in (self.anthropic_api_keys or []))
             if provider == "deepseek":
@@ -3638,7 +4266,7 @@ class Config:
                 and _has_gotify_base_url(self.gotify_url)
             )
             or self.pushplus_token
-            or self.serverchan3_sendkey
+            or (self.serverchan3_sendkey or "").strip()
             or self.custom_webhook_urls
             or self.astrbot_url
             or (self.discord_bot_token and self.discord_main_channel_id)
@@ -3676,8 +4304,8 @@ class Config:
             raw_url = (value or "").strip()
             if not raw_url:
                 return
-            parsed = urlparse(raw_url)
-            if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+            parsed = _safe_urlparse(raw_url)
+            if parsed is not None and parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
                 return
             issues.append(ConfigIssue(
                 severity="warning",
@@ -3811,12 +4439,23 @@ class Config:
         # Only warn when user explicitly set VISION_MODEL (or OPENAI_VISION_MODEL alias).
         # Skipped when vision_model is empty (Vision not intentionally configured).
         if self.vision_model:
-            # Maps provider prefix → the corresponding key list tracked by Config.
-            # vertex_ai shares gemini keys; other LiteLLM-native providers are not
-            # in this map (their keys come from env vars, which we cannot inspect here).
+            _VISION_DIRECT_ENV_PREFIXES = frozenset(
+                {
+                    "azure",
+                    "azure_ai",
+                    "cohere",
+                    "cohere_chat",
+                    "bedrock",
+                    "bedrock_mantle",
+                    "vertex_ai",
+                    "vertex_ai_beta",
+                    "sagemaker",
+                    "sagemaker_chat",
+                    "sagemaker_nova",
+                }
+            )
             _VISION_KEY_MAP = {
                 "gemini": self.gemini_api_keys,
-                "vertex_ai": self.gemini_api_keys,
                 "anthropic": self.anthropic_api_keys,
                 "openai": self.openai_api_keys,
                 "deepseek": self.deepseek_api_keys,
@@ -3824,35 +4463,36 @@ class Config:
             # Derive the primary model's provider prefix so that its key is also
             # checked even when the provider is absent from VISION_PROVIDER_PRIORITY.
             _primary_prefix = (
-                self.vision_model.split("/")[0]
+                self.vision_model.split("/")[0].strip().lower()
                 if "/" in self.vision_model
                 else "openai"
             )
-            _priority_providers = [
-                p.strip().lower()
-                for p in self.vision_provider_priority.split(",")
-                if p.strip()
-            ]
-            # Union: fallback providers + primary model's own provider
-            _all_providers = {_primary_prefix} | set(_priority_providers)
+            if _primary_prefix not in _VISION_DIRECT_ENV_PREFIXES:
+                _priority_providers = [
+                    p.strip().lower()
+                    for p in self.vision_provider_priority.split(",")
+                    if p.strip()
+                ]
+                # Union: fallback providers + primary model's own provider
+                _all_providers = {_primary_prefix} | set(_priority_providers)
 
-            # Align with get_api_keys_for_model: keys must be non-empty and len >= 8
-            _has_any_key = any(
-                any(k and len(k) >= 8 for k in (_VISION_KEY_MAP.get(p) or []))
-                for p in _all_providers
-                if p in _VISION_KEY_MAP
-            )
-            if not _has_any_key:
-                _checked = sorted(_all_providers & _VISION_KEY_MAP.keys())
-                issues.append(ConfigIssue(
-                    severity="warning",
-                    message=(
-                        "VISION_MODEL 已配置，但未找到可用的 Vision API Key "
-                        f"（已检查：{', '.join(_checked)}）。"
-                        "图片股票代码提取功能将不可用，请配置对应的 API Key。"
-                    ),
-                    field="VISION_MODEL",
-                ))
+                # Align with get_api_keys_for_model: keys must be non-empty and len >= 8
+                _has_any_key = any(
+                    any(k and len(k) >= 8 for k in (_VISION_KEY_MAP.get(p) or []))
+                    for p in _all_providers
+                    if p in _VISION_KEY_MAP
+                )
+                if not _has_any_key:
+                    _checked = sorted(_all_providers & _VISION_KEY_MAP.keys())
+                    issues.append(ConfigIssue(
+                        severity="warning",
+                        message=(
+                            "VISION_MODEL 已配置，但未找到可用的 Vision API Key "
+                            f"（已检查：{', '.join(_checked)}）。"
+                            "图片股票代码提取功能将不可用，请配置对应的 API Key。"
+                        ),
+                        field="VISION_MODEL",
+                    ))
 
         return issues
 
@@ -3896,8 +4536,11 @@ def get_api_keys_for_model(model: str, config: Config) -> List[str]:
     no Router is built and a direct litellm.completion() call is needed.
     """
     provider = _get_litellm_provider(model)
-    if provider in {"gemini", "vertex_ai"}:
+    if provider == "gemini":
         return [k for k in config.gemini_api_keys if k and len(k) >= 8]
+    if provider in {"vertex_ai", "vertex_ai_beta"}:
+        vertex_key = os.getenv("VERTEXAI_API_KEY", "").strip()
+        return [vertex_key] if len(vertex_key) >= 8 else []
     if provider == "anthropic":
         return [k for k in config.anthropic_api_keys if k and len(k) >= 8]
     if provider == "deepseek":

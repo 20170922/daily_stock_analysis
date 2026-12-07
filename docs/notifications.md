@@ -15,7 +15,7 @@
 | ntfy | 静态配置 | `NTFY_URL` | `NTFY_TOKEN`, `WEBHOOK_VERIFY_SSL` | `NTFY_URL` 必须包含 topic path，例如 `https://ntfy.sh/my-topic` |
 | Gotify | 静态配置 | `GOTIFY_URL`, `GOTIFY_TOKEN` | `WEBHOOK_VERIFY_SSL` | `GOTIFY_URL` 是 server base URL，不包含 `/message`；token 通过 `X-Gotify-Key` Header 发送 |
 | PushPlus | 静态配置 | `PUSHPLUS_TOKEN` | `PUSHPLUS_TOPIC` | `PUSHPLUS_TOPIC` 仅在 token 存在时生效 |
-| Server酱3 | 静态配置 | `SERVERCHAN3_SENDKEY` | - | 手机 App 推送 |
+| Server酱3 | 静态配置 | `SERVERCHAN3_SENDKEY` | - | 手机 App 推送，支持 Server酱 Max（`scx-`）/ Server酱³（`sctp`）/ Turbo（`SCT`）SendKey 自动路由 |
 | 自定义 Webhook | 静态配置 | `CUSTOM_WEBHOOK_URLS` | `CUSTOM_WEBHOOK_BEARER_TOKEN`, `CUSTOM_WEBHOOK_BODY_TEMPLATE`, `WEBHOOK_VERIFY_SSL` | 支持多个 URL，逗号分隔 |
 | Discord | 静态配置 | `DISCORD_WEBHOOK_URL` 或 `DISCORD_BOT_TOKEN` + `DISCORD_MAIN_CHANNEL_ID` | `DISCORD_INTERACTIONS_PUBLIC_KEY` | Webhook 与 Bot 均可启用发送 |
 | Slack | 静态配置 | `SLACK_WEBHOOK_URL` 或 `SLACK_BOT_TOKEN` + `SLACK_CHANNEL_ID` | - | Bot 优先用于文本与图片同频道发送 |
@@ -26,6 +26,8 @@
 | Telegram 会话 | 运行时上下文 | - | - | 从来源消息上下文提取，交互式命令结果仅回到来源会话 |
 
 Discord 长报告发送复用现有分片链路：单条 `content` 运行时不会超过 Discord 2000 字符限制，Webhook 与 Bot API 都会逐片发送并在片与片之间短暂等待；遇到 429 时按 Discord 返回的 `retry_after` 或 `Retry-After` 做有限重试，避免中途限流后只收到前半段报告。
+
+Telegram 文本消息遇到 HTTP 429 时，优先按 [Bot API 的 `parameters.retry_after`](https://core.telegram.org/bots/api#responseparameters) 等待；该字段不可用时使用 `Retry-After` 响应头，再回退到指数退避。每条消息仍最多尝试 3 次，最后一次失败后不再等待或重试。
 
 ## Minimal / Advanced 分层
 
@@ -41,12 +43,17 @@ Discord 长报告发送复用现有分片链路：单条 `content` 运行时不�
 
 ## 报告渲染与分片
 
-当前默认推送报告的入口、内容来源和整体版式保持不变。本阶段只收敛通知渲染的技术路线：沉淀渠道能力画像、发送前消息结构和结构感知分片能力，避免后续按渠道扩展时继续在各 sender 中堆叠平行逻辑。
+分析主流程（单股推送、批量日报、大盘复盘与合并推送）在发送时从内存结果实时派生只读 `DashboardReportViewModel` / `MarketReviewViewModel`（`src/services/report_viewmodel.py`，零数据库迁移、不新增环境变量），在保留全量内容的前提下按渠道原生能力渲染；直接调用 `send(markdown)` 或未提供 ViewModel 时继续沿用兼容 Markdown 渲染与分片路径：
 
-默认发送路径沿用既有 sender 行为，不接入新增 renderer：飞书和 Telegram 继续使用原有兼容转换，企业微信、Slack 继续使用原有分片逻辑，避免改变线上可见报告版式。新增的渠道能力画像、PreparedMessage、renderer preset 和结构感知分片仅作为后续扩展基础；如需启用企业微信、飞书、Telegram、Slack 等渠道专用 renderer，应通过显式配置、真实发送验证和回归测试逐步接入。
+- **Email**：使用响应式金融研报卡片 HTML（`templates/email_report.html.j2` + `src/services/email_card_renderer.py`），在手机 375px 与桌面 900px 均以卡片与 2×2 网格呈现全部信息（点位、风险、归因进度条、分组清单、行情/均线、财务/板块、指数与题材），零横向裁切且远低于 Gmail ~102KB 上限；无 ViewModel 时仍走 `markdown_to_html_document`（已补 viewport 与防数字竖排）。
+- **飞书（Webhook / App Bot）**：升级为 Card JSON 2.0（`schema: "2.0"`，需飞书客户端 **≥7.20**），使用语义配色 Header、`text_tag_list` 状态胶囊、中性浅灰 `column_set` 2×2 点位网格（搭配语义 `<text_tag>` 与字体色）及原生 `collapsible_panel` 分层折叠（主屏 3 秒扫读核心决策与止损，详情折叠保留全量，无需公网 Web URL）；若接口明确拒收 2.0 卡片则自动降级回 Card 1.0 发送。工作台按钮的配置见[飞书完整指南](full-guide.md#飞书)。
+- **Telegram**：升级为 `parse_mode="HTML"`，大盘指数使用对齐 `<pre>` 紧凑表，个股采用粗体价格/止损层级与 `<blockquote expandable>` 折叠次要详情，严守 UTF-16 4096 上限并在解析失败时自动降级纯文本。
+- **企业微信（Webhook / AI Bot）**：`WECHAT_MSG_TYPE=markdown` 与 `wecom_aibot` 均接入 ViewModel 语义配色版式（`src/services/wecom_markdown_renderer.py`），原生使用 `<font color="info|warning|comment">` 区分涨跌/警示/次要信息、以 `>` 引用块呈现核心结论与风险警报，并按大盘/个股模块语义分片（严控 4096 UTF-8 字节）；纯 Markdown 经 `format_wechat_markdown()` 消除管道表格裸露，`text` 模式保持既有兼容路径。
+- **PushPlus**：提供 ViewModel 且单封机构研报卡片 HTML `<= 19.5KB` 时直接复用 `render_email_card_html()` 以 `template="html"` 发送，超限或无 ViewModel 自动无缝回退原有 `template="markdown"` 分片路径。
+- **钉钉 / Discord / Slack / Gotify / Pushover / Bark / Server酱³**：钉钉（含自定义 Webhook 钉钉分支）先压平管道表格并按 `json.dumps(..., ensure_ascii=True)` 线缆字节严控 `<= 20,000B` 分片；Discord（含自定义 Webhook Discord 分支）先压平管道表格并按 2000 字符完整分片（不再硬截断 1900 字丢尾）；Slack（含自定义 Webhook Slack 分支）经 `format_slack_mrkdwn()` 转义控制字符并输出清洁 Block Kit；Gotify 压平管道表格避免 Android 端裸露竖线；Pushover 与 Bark 先压平表格再转清爽纯文本；Server酱³ 校验响应 `code`/`errno` 业务错误码并提取紧凑 `short` 摘要。
 
 兼容性排除说明：
-- 本轮未改动 `src/notification_sender/wechat_sender.py`、`src/notification_sender/slack_sender.py`、`src/notification_sender/telegram_sender.py` 的发送路径；`src/notification_sender/feishu_sender.py` 新增 `send_feishu_file()` 文件发送路径，Webhook 模式回退为发送文件内容文本，App Bot 文字发送路径（`send_to_feishu` → `_send_via_app_bot`）保持不变。
+- `send_feishu_file()` 通过 App Bot 上传文件，Webhook 模式回退为发送文件内容文本。
 - `model_used` 只在报告渲染末尾展示，不参与 provider/model/base_url 的 runtime 选择、保存、清理或迁移。若某次 CI 扫描到“provider/API 兼容迁移”类关键词，命中范围应优先回归到测试夹具中的 `model_used` 示例与报告快照 fixture（`tests/fixtures/notification_reports/*.md`），以及 `src/notification.py` 对 `report_show_llm_model` 的仅展示开关逻辑。
 - `REPORT_SHOW_LLM_MODEL` 与 `report_renderer_enabled` 均为展示/降级策略开关：关闭仅影响报告可见结构，不会触发配置迁移或运行时参数回退；回退方式为恢复 `true`（或移除该项）或恢复默认配置。
 
@@ -177,6 +184,8 @@ CUSTOM_WEBHOOK_URLS=https://api.day.app/YOUR_BARK_KEY
 CUSTOM_WEBHOOK_BODY_TEMPLATE={"title":$title_json,"body":$content_json,"group":"stock"}
 ```
 
+Bark 经 APNs 下发，单条通知的完整 payload 上限为 4096 字节，超限时 Bark 服务端返回 HTTP 500，手机收不到消息。因此主机名为 `api.day.app` 的 Webhook，其最终 payload（含全局模板渲染结果）中的 `body` 字段会按 JSON 编码后约 3000 字节截断并以 `...` 结尾，中文报告约保留 1000 字；完整报告请在 Web 页面或其他渠道查看。自建 Bark 服务 URL 不会被自动识别，需自行控制正文长度。
+
 AstrBot 已是一等通知渠道，优先使用 `ASTRBOT_URL` 和可选的 `ASTRBOT_TOKEN`。只有需要把 AstrBot 兼容端点放入 `CUSTOM_WEBHOOK_URLS` 时，才使用 custom webhook 模板，例如：
 
 ```env
@@ -189,6 +198,8 @@ ntfy 已是一等通知渠道，优先使用 `NTFY_URL` 和可选的 `NTFY_TOKEN
 NTFY_URL=https://ntfy.sh/my-topic
 NTFY_TOKEN=
 ```
+
+ntfy 服务端默认 `message-size-limit` 为 4096 字节：超过上限的消息不再作为正文展示，JSON 请求体超过上限 2 倍（8192 字节）会被直接以 HTTP 413 拒收。因此超长报告会按章节边界拆成多条消息依次发送，每条正文不超过 3900 字节，标题追加 `(1/N)` 分页，请求体使用 UTF-8 JSON；任意一条发送失败时该渠道整体记为失败，其余分页仍会继续发送。短消息仍只发送一条，标题不变。
 
 Gotify 已是一等通知渠道，优先使用 `GOTIFY_URL` 和 `GOTIFY_TOKEN`。`GOTIFY_URL` 表示 Gotify server base URL，可包含反向代理 path prefix，但不包含 `/message`；系统发送时会拼接固定 `/message` API，并通过 `X-Gotify-Key` Header 发送 application token。`NTFY_URL` 是完整 topic endpoint，而 `GOTIFY_URL` 是 server base URL，这是两个服务 API 设计差异导致的刻意选择：
 

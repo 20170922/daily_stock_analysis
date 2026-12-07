@@ -165,9 +165,16 @@ def _warn_if_open_cors_without_auth() -> None:
 
 from api.v1 import api_v1_router
 from api.middlewares.auth import add_auth_middleware
+from api.middlewares.security_guard import add_guard_middleware, is_guard_enabled
 from api.middlewares.error_handler import add_error_handlers
 from api.v1.schemas.common import HealthResponse
 from src.auth import is_auth_enabled
+from src.core.desktop_runtime import (
+    DESKTOP_HEALTH_CHALLENGE_HEADER,
+    DESKTOP_HEALTH_PROOF_HEADER,
+    capture_desktop_runtime_auth,
+    compute_desktop_health_proof,
+)
 from src.data.stock_index_loader import find_existing_stock_index_path
 from src.services.system_config_service import SystemConfigService
 from src.services.runtime_scheduler import (
@@ -321,6 +328,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
         配置完成的 FastAPI 应用实例
     """
     # 默认静态文件目录
+    capture_desktop_runtime_auth()
     _register_frontend_asset_mime_types()
 
     if static_dir is None:
@@ -366,6 +374,15 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
         _warn_if_open_cors_without_auth()
         allowed_origins = ["*"]
     
+    # Optional fastapi-guard (GUARD_ENABLED, default off). Starlette makes the last
+    # added middleware the outermost, so with the guard on the order is
+    # CORS > guard > auth: guard 429/403 responses carry CORS headers and the guard
+    # screens a request before the auth middleware sees it. Off keeps the old order.
+    guard_enabled = is_guard_enabled()
+    if guard_enabled:
+        add_auth_middleware(app)
+        add_guard_middleware(app)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
@@ -374,7 +391,8 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    add_auth_middleware(app)
+    if not guard_enabled:
+        add_auth_middleware(app)
     
     # ============================================================
     # 注册路由
@@ -446,8 +464,13 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
         summary="健康检查",
         description="用于负载均衡器或监控系统检查服务状态"
     )
-    async def health_check() -> HealthResponse:
+    async def health_check(request: Request, response: Response) -> HealthResponse:
         """健康检查接口"""
+        challenge = (request.headers.get(DESKTOP_HEALTH_CHALLENGE_HEADER) or "").strip()
+        proof = compute_desktop_health_proof(challenge)
+        if proof is not None:
+            response.headers[DESKTOP_HEALTH_PROOF_HEADER] = proof
+            response.headers["Cache-Control"] = "no-store"
         return HealthResponse(
             status="ok",
             timestamp=datetime.now().isoformat()
