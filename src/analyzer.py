@@ -3390,6 +3390,19 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 
         if isinstance(content, list):
             return strip_leading_think_wrapper(self._extract_text_blocks(content))
+        if isinstance(content, str) and content.strip():
+            return strip_leading_think_wrapper(content)
+        # Thinking 模型可能返回空 content（如 deepseek 推理版网关长文调用）。
+        # 禁止把 reasoning_content（思考过程）当正文：与 ranker 一致，
+        # 空正文返回 ""，由上层走"空响应→换模型/跳过章节"路径，避免思考草稿污染报告。
+        reasoning = None
+        if message is not None:
+            reasoning = self._get_response_field(message, "reasoning_content")
+        if reasoning is None:
+            reasoning = self._get_response_field(choice, "reasoning_content")
+        if isinstance(reasoning, str) and reasoning.strip():
+            logger.warning("[LiteLLM] content 为空且仅有 reasoning_content，已丢弃思考过程并返回空，由上层 fallback 处理")
+            return ""
         if isinstance(content, str):
             return strip_leading_think_wrapper(content)
         return str(content).strip() if content is not None else ""

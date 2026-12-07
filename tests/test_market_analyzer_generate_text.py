@@ -4752,3 +4752,52 @@ Index text.
         assert violations == [], (
             f"market_analyzer.py still accesses private Analyzer attributes: {violations}"
         )
+
+
+class TestExtractCompletionReasoningFallback:
+    def _make_analyzer(self):
+        from unittest.mock import MagicMock, patch
+
+        with patch("src.analyzer.get_config") as mock_cfg:
+            cfg = MagicMock()
+            cfg.litellm_model = "openai/auto/deepseek-v4-flash"
+            cfg.litellm_fallback_models = []
+            cfg.gemini_api_keys = []
+            cfg.anthropic_api_keys = []
+            cfg.openai_api_keys = []
+            cfg.deepseek_api_keys = []
+            cfg.llm_model_list = []
+            cfg.openai_base_url = None
+            cfg.generation_backend = "litellm"
+            cfg.generation_fallback_backend = "litellm"
+            mock_cfg.return_value = cfg
+            from src.analyzer import GeminiAnalyzer
+            analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+            analyzer._router = None
+            analyzer._litellm_available = True
+            analyzer._config_override = cfg
+            return analyzer
+
+    def test_reasoning_content_discarded_when_content_empty(self):
+        # thinking 模型空 content 时禁止把思考过程当正文，返回空由上层 fallback 处理
+        analyzer = self._make_analyzer()
+        response = {
+            "choices": [{
+                "message": {"role": "assistant", "content": "", "reasoning_content": "思考过程结论正文"},
+            }],
+        }
+        assert analyzer._extract_completion_text(response) == ""
+
+    def test_content_preferred_over_reasoning(self):
+        analyzer = self._make_analyzer()
+        response = {
+            "choices": [{
+                "message": {"role": "assistant", "content": "最终正文", "reasoning_content": "思考过程"},
+            }],
+        }
+        assert analyzer._extract_completion_text(response) == "最终正文"
+
+    def test_empty_both_stays_empty(self):
+        analyzer = self._make_analyzer()
+        response = {"choices": [{"message": {"role": "assistant", "content": ""}}]}
+        assert analyzer._extract_completion_text(response) == ""
