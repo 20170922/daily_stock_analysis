@@ -148,12 +148,14 @@ def test_index_daily_route_uses_fixed_order_symbols_and_diagnostics() -> None:
     assert tickflow.daily_calls == []
     assert yfinance.daily_calls == ["000016.SS"]
     assert [item.kwargs["provider"] for item in record_run.call_args_list] == [
+        "HithinkFetcher",
         "TencentFetcher",
         "AkshareFetcher",
         "TickFlowFetcher",
         "YfinanceFetcher",
     ]
     assert [item.kwargs.get("fallback_to") for item in record_run.call_args_list] == [
+        "TencentFetcher",
         "AkshareFetcher",
         "TickFlowFetcher",
         "YfinanceFetcher",
@@ -168,6 +170,7 @@ def test_index_daily_route_uses_fixed_order_symbols_and_diagnostics() -> None:
         )
         for item in record_run.call_args_list
     ] == [
+        (False, "unavailable", "数据源未配置或暂不可用", 0),
         (False, "RuntimeError", "tencent failed", 0),
         (False, "empty", "empty result", 0),
         (False, "unavailable", "数据源未配置或暂不可用", 0),
@@ -321,6 +324,7 @@ def test_index_daily_skips_unsupported_provider_symbols_without_health_failure()
     assert source == ""
     assert all(fetcher.daily_calls == [] for fetcher in fetchers)
     assert [item.kwargs["error_type"] for item in record_run.call_args_list] == [
+        "unsupported",
         "unsupported",
         "unsupported",
         "unsupported",
@@ -671,9 +675,10 @@ def test_csi_daily_route_skips_unsupported_providers_without_health_failure() ->
     assert tickflow.daily_calls == []
     assert yfinance.daily_calls == []
     # Unsupported providers recorded as unsupported, no health failure.
-    # AkShare's successful call short-circuits the loop, so only Tencent
+    # AkShare's successful call short-circuits the loop, so Hithink/Tencent
     # (unsupported) and AkShare (success) are recorded.
     assert [item.kwargs.get("error_type") for item in record_run.call_args_list] == [
+        "unsupported",
         "unsupported",
         None,
     ]
@@ -698,8 +703,9 @@ def test_csi_daily_route_returns_empty_when_akshare_fails() -> None:
     assert akshare.daily_calls == ["csi930955"]
     assert tickflow.daily_calls == []
     assert yfinance.daily_calls == []
-    # Tencent/TickFlow/Yahoo are unsupported (no network), AkShare failed.
+    # Hithink/Tencent/TickFlow/Yahoo are unsupported (no network), AkShare failed.
     assert [item.kwargs["error_type"] for item in record_run.call_args_list] == [
+        "unsupported",
         "unsupported",
         "RuntimeError",
         "unsupported",
