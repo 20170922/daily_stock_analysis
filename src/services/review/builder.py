@@ -120,6 +120,7 @@ class DeepReviewBuilder:
             conventions.get("reason_groups") or data_sources.get("reason_groups") or []
         )
         self.not_advice: str = str(conventions.get("not_advice") or "")
+        self.trading_master_switch: str = str(conventions.get("trading_master_switch") or "").strip()
 
     # -- 取数 ----------------------------------------------------------
     def _index_bars(self, code: str, start: str, end: str) -> List[Dict[str, Any]]:
@@ -465,12 +466,16 @@ class DeepReviewBuilder:
                 prompts.append(f"## {section.get('title', key)}\n{section['prompt']}")
             if not prompts:
                 continue
+            rules_block = ""
+            if self.trading_master_switch:
+                rules_block = f"{self.trading_master_switch}\n\n"
             prompt = (
                 "你是 A 股短线复盘助手，只基于【数据包】写复盘，不编造数据。\n\n"
+                f"{rules_block}"
                 f"【数据包】\n{self._packet_text(packet)}\n\n"
                 f"{history_block}\n\n"
                 + "\n\n".join(prompts)
-                + "\n\n直接输出各章节正文（三级标题开头），不要输出说明文字。"
+                + "\n\n直接输出各章节正文（三级标题「### 章节名」开头，一章一标题），不要输出说明文字。"
             )
             try:
                 text = self.analyzer.generate_text(prompt, max_tokens=max_tokens, temperature=temperature)
@@ -483,7 +488,7 @@ class DeepReviewBuilder:
 
     # -- 组装 --------------------------------------------------------------
     def build(self, today: str) -> str:
-        """生成完整八章 Markdown（取数失败抛 DeepReviewUnavailable）。"""
+        """生成完整深度复盘 Markdown（取数失败抛 DeepReviewUnavailable）。"""
         packet = self._collect_packet(today)
         from .history import build_history_context, render_lifemap
 

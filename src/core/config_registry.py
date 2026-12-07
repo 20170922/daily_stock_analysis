@@ -3884,7 +3884,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "MARKET_REVIEW_STRUCTURE": {
         "title": "Market Review Structure",
-        "description": "Review structure config from review_structures/: deep_limitup_cn (8-section limit-up review) or legacy (old template flow). Add a YAML file to add a style without code changes.",
+        "description": "Review structure config from review_structures/: deep_limitup_cn (deep limit-up review with battle-plan sections) or legacy (old template flow). Add a YAML file to add a style without code changes.",
         "category": "system",
         "data_type": "string",
         "ui_control": "text",

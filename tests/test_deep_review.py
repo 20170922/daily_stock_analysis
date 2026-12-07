@@ -108,7 +108,7 @@ class _FakeAnalyzer:
 
     def generate_text(self, prompt, max_tokens=2048, temperature=0.7):
         self.prompts.append(prompt)
-        return "### 三、当日主线判断\n- 测试主线：连板高度 3 板。"
+        return "### 三、当日主线与情绪位置\n- 测试主线：连板高度 3 板。"
 
 
 def _structure():
@@ -127,11 +127,11 @@ def _structure():
             {"key": "market_status", "title": "一、大盘状态", "mode": "data"},
             {"key": "limitup", "title": "二、涨停板分析", "mode": "data"},
             {"key": "hotlist", "title": "热度榜", "mode": "data"},
-            {"key": "mainline", "title": "三、当日主线判断", "mode": "llm", "prompt": "写主线。"},
-            {"key": "lifemap", "title": "八、本周生命图谱", "mode": "history"},
+            {"key": "mainline_emotion", "title": "三、当日主线与情绪位置", "mode": "llm", "prompt": "写主线。"},
+            {"key": "lifemap", "title": "九、本周生命图谱", "mode": "history"},
             {"key": "notes", "title": "数据说明", "mode": "data"},
         ],
-        "llm": {"groups": [["mainline"]], "temperature": 0.3, "max_tokens": 100},
+        "llm": {"groups": [["mainline_emotion"]], "temperature": 0.3, "max_tokens": 100},
     }
 
 
@@ -141,7 +141,15 @@ class TestLoader(unittest.TestCase):
         structure = load_structure("deep_limitup_cn")
         self.assertIsNotNone(structure)
         keys = [s.get("key") for s in structure["sections"]]
-        for expected in ("market_status", "limitup", "mainline", "lifemap", "notes"):
+        for expected in (
+            "market_status",
+            "limitup",
+            "mainline_emotion",
+            "high_turnover",
+            "battle_plan",
+            "lifemap",
+            "notes",
+        ):
             self.assertIn(expected, keys)
 
     def test_legacy_and_unknown_return_none(self):
@@ -201,7 +209,7 @@ class TestBuilder(unittest.TestCase):
     def test_full_build_without_llm(self):
         builder = DeepReviewBuilder(fetcher=_FakeFetcher(), structure=_structure())
         report = builder.build("20261013")
-        for title in ("一、大盘状态", "二、涨停板分析", "热度榜", "八、本周生命图谱", "数据说明"):
+        for title in ("一、大盘状态", "二、涨停板分析", "热度榜", "九、本周生命图谱", "数据说明"):
             self.assertIn(title, report)
         self.assertIn("66.67%", report)  # 封板率 2/(2+1)
 
