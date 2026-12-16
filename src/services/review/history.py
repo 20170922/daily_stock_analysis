@@ -39,14 +39,14 @@ def _read_report(date_yyyymmdd: str) -> str:
 
 
 def _extract_expectations(text: str) -> List[str]:
-    """提取"明日只核对 N 条"下面的条目行。"""
+    """提取复盘稿中「开盘只核对 / 只核对 N 条」下的条目行（兼容旧版收盘核对）。"""
     lines = text.splitlines()
     out: List[str] = []
     capturing = False
     for line in lines:
         stripped = line.strip()
         if not capturing:
-            if "只核对" in stripped:
+            if "开盘只核对" in stripped or "只核对" in stripped:
                 capturing = True
             continue
         if stripped.startswith(("- ", "* ", "+ ")):

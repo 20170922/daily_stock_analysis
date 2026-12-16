@@ -2,11 +2,17 @@
 """HithinkFetcher unit tests (mocked HTTP, no API key needed)."""
 
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
 from data_provider.base import DataFetchError
-from data_provider.hithink_fetcher import HithinkFetcher, _is_index_thscode, to_thscode
+from data_provider.hithink_fetcher import (
+    HithinkFetcher,
+    _is_index_thscode,
+    _shanghai_midnight_ms,
+    to_thscode,
+)
 from data_provider.realtime_types import RealtimeSource
 
 
@@ -390,6 +396,45 @@ class TestHithinkFetcher(unittest.TestCase):
         fetcher = HithinkFetcher(api_key="k", session_factory=lambda: _RouteSession([]))
         fetcher._fetch_raw_data("300364", "2026-10-12", "2026-10-13", adjust="none")
         self.assertEqual(seen[0][1].get("adjust"), "none")
+
+    def test_market_breadth_returns_none_when_parquet_lags_request_day(self):
+        dump_url = {
+            "code": 0,
+            "message": "ok",
+            "data": {"presigned_url": "https://example.com/daily-k-10d.parquet"},
+        }
+        fetcher = _fetcher([("daily-k-10d", dump_url)])
+        d8 = _shanghai_midnight_ms("20261208")
+        d9 = _shanghai_midnight_ms("20261209")
+        df = pd.DataFrame(
+            {
+                "thscode": ["600001.SH", "600001.SH"],
+                "date_ms": [d8, d9],
+                "close_price": [10.0, 11.0],
+            }
+        )
+        with patch("urllib.request.urlretrieve"), patch("pandas.read_parquet", return_value=df):
+            self.assertIsNone(fetcher.get_market_breadth("20261210"))
+
+    def test_market_breadth_counts_when_parquet_has_request_day(self):
+        dump_url = {
+            "code": 0,
+            "message": "ok",
+            "data": {"presigned_url": "https://example.com/daily-k-10d.parquet"},
+        }
+        fetcher = _fetcher([("daily-k-10d", dump_url)])
+        d9 = _shanghai_midnight_ms("20261209")
+        d10 = _shanghai_midnight_ms("20261210")
+        df = pd.DataFrame(
+            {
+                "thscode": ["600001.SH", "600001.SH", "600002.SH", "600002.SH"],
+                "date_ms": [d9, d10, d9, d10],
+                "close_price": [10.0, 11.0, 20.0, 19.0],
+            }
+        )
+        with patch("urllib.request.urlretrieve"), patch("pandas.read_parquet", return_value=df):
+            result = fetcher.get_market_breadth("20261210")
+        self.assertEqual(result, {"up_count": 1, "down_count": 1, "flat_count": 0})
 
 
 if __name__ == "__main__":

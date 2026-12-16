@@ -485,6 +485,14 @@ class HithinkFetcher(BaseFetcher):
             if len(past) < 2:
                 return None
             prev_ms, cur_ms = past[-2], past[-1]
+            # dump 在收盘后可能尚未写入当日 bar；此时 past[-1] 实为上一交易日，禁止当成本日宽度。
+            if cur_ms != target_ms:
+                logger.warning(
+                    "[Hithink] breadth parquet latest_ms=%s lags request=%s, fallback snapshot",
+                    cur_ms,
+                    date,
+                )
+                return None
             pivot = sub[sub["date_ms"].isin((prev_ms, cur_ms))].pivot_table(
                 index="thscode", columns="date_ms", values="close_price", aggfunc="last"
             )

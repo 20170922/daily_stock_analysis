@@ -885,8 +885,6 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
             limit = 5
             top_concepts, bottom_concepts = self.data_manager.get_concept_rankings(limit, specific_themes=True)
-            if not top_concepts and not bottom_concepts:
-                top_concepts, bottom_concepts = self.data_manager.get_board_movers_sample_rankings(limit)
 
             if top_concepts or bottom_concepts:
                 overview.top_concepts = top_concepts

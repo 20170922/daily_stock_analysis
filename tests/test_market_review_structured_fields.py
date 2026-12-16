@@ -326,27 +326,23 @@ class TestPayloadStructuredFields:
         assert payload["summary"]["position_advice"] is None
         assert payload["summary"]["core_conclusion"] is None
 
-    @pytest.mark.parametrize("sample_available", [False, True])
     @pytest.mark.parametrize("concept_timeout", [False, True])
-    def test_review_falls_back_when_concept_quotes_are_unusable(self, monkeypatch, sample_available, concept_timeout):
+    def test_review_shows_industry_when_concept_quotes_are_unusable(self, monkeypatch, concept_timeout):
         import akshare as ak
 
-        sample = pd.DataFrame({
-            "板块名称": ["融资融券", "机器人", "玻璃基板", "MLCC", "CXO", "人工智能", "无行情"],
-            "涨跌幅": [99, 3.6, 2.4, 1.8, -2.1, 0, "--"],
+        unusable_rows = pd.DataFrame({
+            "板块名称": ["融资融券", "人工智能", "无行情"],
+            "涨跌幅": [99, 0, "--"],
         })
-        unusable_rows = sample.iloc[[0, 5, 6]]
         calls = []
 
         def bounded_fetch(method, *, timeout, call_name, enable_eastmoney_patch):
             assert timeout > 0
             calls.append(method)
-            if method is ak.stock_board_concept_name_em:
-                if concept_timeout:
-                    raise TimeoutError("concept quotes unavailable")
-                return unusable_rows
-            assert method is ak.stock_board_change_em
-            return sample if sample_available else unusable_rows
+            assert method is ak.stock_board_concept_name_em
+            if concept_timeout:
+                raise TimeoutError("concept quotes unavailable")
+            return unusable_rows
 
         monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", bounded_fetch)
         monkeypatch.setattr(DataFetcherManager, "_concept_rankings_cache", {})
@@ -358,22 +354,11 @@ class TestPayloadStructuredFields:
         ma._get_concept_rankings(overview)
         result = ma._run_daily_review_parts()
 
-        assert calls == [ak.stock_board_concept_name_em, ak.stock_board_change_em]
-        if not sample_available:
-            assert not overview.top_concepts and not overview.bottom_concepts
-            assert "行业参考" in result.report
-            assert "通用设备制造业" in result.report
-            assert "板块异动样本" not in result.report
-            return
-
-        assert [row["name"] for row in overview.top_concepts] == ["机器人", "玻璃基板", "MLCC"]
-        assert overview.bottom_concepts == [
-            {"name": "CXO", "change_pct": -2.1, "source": BOARD_MOVERS_SAMPLE_SOURCE}
-        ]
-        assert "板块异动样本" in result.report
-        assert "| 1 | 机器人 | +3.60% |" in result.report
-        assert "| 1 | CXO | -2.10% |" in result.report
-        assert "通用设备制造业" not in result.report
+        assert calls == [ak.stock_board_concept_name_em]
+        assert not overview.top_concepts and not overview.bottom_concepts
+        assert "行业参考" in result.report
+        assert "通用设备制造业" in result.report
+        assert "板块异动样本" not in result.report
 
     def test_review_industry_fallback_excludes_flat_and_wrong_direction(self):
         ma = _make_analyzer()

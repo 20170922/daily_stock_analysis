@@ -456,7 +456,11 @@ class DeepReviewBuilder:
             return results
         history_block = ""
         if prev_expectations:
-            history_block = "【昨日预期】（只验证这些条目）\n" + "\n".join(f"- {e}" for e in prev_expectations)
+            history_block = (
+                "【昨日预期】（回顾「开盘只核对」条目；早盘可判的写 9:25/9:45 实际，"
+                "旧稿若是收盘口径则在实际列标注盘后验证）\n"
+                + "\n".join(f"- {e}" for e in prev_expectations)
+            )
         for group in groups:
             prompts = []
             for key in group:

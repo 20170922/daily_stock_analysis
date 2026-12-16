@@ -490,6 +490,19 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        '--morning-plan',
+        action='store_true',
+        help='根据前一交易日复盘生成早盘计划（9:25 快照核对，输出 reports/morning_plan_YYYYMMDD.md）'
+    )
+
+    parser.add_argument(
+        '--morning-plan-date',
+        type=str,
+        default=None,
+        help='早盘计划所属交易日 YYYYMMDD（默认当天；收盘后预览次日可填下一交易日）'
+    )
+
+    parser.add_argument(
         '--no-market-review',
         action='store_true',
         help='跳过大盘复盘分析'
@@ -2336,6 +2349,35 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "ETF rotation completed: as_of=%s target=%s failed=%s",
                 f"{report.as_of:%Y-%m-%d}", report.target_weights, list(report.failed_codes),
             )
+            return 0
+
+        # 模式0.9: 早盘计划（前日复盘开盘核对）
+        if getattr(args, 'morning_plan', False):
+            from src.core.trading_calendar import get_open_markets_today
+
+            if (
+                not getattr(args, 'force_run', False)
+                and getattr(config, 'trading_day_check_enabled', True)
+                and 'cn' not in get_open_markets_today()
+            ):
+                logger.info(
+                    "A-share market is closed today, skipping morning plan. Use --force-run to override."
+                )
+                return 0
+            from src.services.morning_plan import run_morning_plan
+
+            logger.info("Mode: Morning plan")
+            try:
+                session = (getattr(args, 'morning_plan_date', None) or '').strip() or None
+                _, path = run_morning_plan(
+                    config,
+                    session_date=session,
+                    send_notification=not args.no_notify,
+                )
+                logger.info("Morning plan written to %s", path)
+            except Exception as exc:
+                logger.error("[MorningPlan] failed: %s", exc)
+                return 1
             return 0
 
         # 模式1: 仅大盘复盘

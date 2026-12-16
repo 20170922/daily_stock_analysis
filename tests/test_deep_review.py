@@ -174,6 +174,11 @@ class TestHistory(unittest.TestCase):
 
         text = "### 六\n明日只核对这 5 条：\n- 上证收红\n- 龙版涨停\n\n### 七\n"
         self.assertEqual(_extract_expectations(text), ["上证收红", "龙版涨停"])
+        text_open = "### 五\n明日开盘只核对 5 条\n- 【9:25】空间龙竞价封单≥1亿→低吸观望\n\n### 六\n"
+        self.assertEqual(
+            _extract_expectations(text_open),
+            ["【9:25】空间龙竞价封单≥1亿→低吸观望"],
+        )
 
 
 class TestBuilder(unittest.TestCase):
